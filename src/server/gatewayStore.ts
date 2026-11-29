@@ -2231,10 +2231,14 @@ export class GatewayStore {
   ): { server?: McpServer; error?: string } {
     const server = this.servers.find((s) => s.id === serverId);
     if (!server) return { error: '未找到指定 MCP Server。' };
-    const nextTrusted = patch.approvedByUser === true && typeof patch.trustedCommand === 'boolean' ? patch.trustedCommand : server.trustedCommand === true;
-    const nextCustomApproved = patch.approvedByUser === true && typeof patch.allowCustomCommand === 'boolean' ? patch.allowCustomCommand : server.customCommandApproved === true;
     const nextCommand = patch.commandOrUrl?.trim() || server.commandOrUrl;
-    const nextArgs = patch.args || server.args || [];
+    const nextArgs = Array.isArray(patch.args) ? patch.args.map((a) => String(a)) : (server.args || []);
+    const commandOrArgsChanged = nextCommand !== server.commandOrUrl
+      || JSON.stringify(nextArgs) !== JSON.stringify((server.args || []).map((a) => String(a)));
+    const explicitTrust = patch.approvedByUser === true && typeof patch.trustedCommand === 'boolean' ? patch.trustedCommand : undefined;
+    const explicitCustom = patch.approvedByUser === true && typeof patch.allowCustomCommand === 'boolean' ? patch.allowCustomCommand : undefined;
+    const nextTrusted = explicitTrust !== undefined ? explicitTrust : (commandOrArgsChanged ? false : server.trustedCommand === true);
+    const nextCustomApproved = explicitCustom !== undefined ? explicitCustom : (commandOrArgsChanged ? false : server.customCommandApproved === true);
     const nextProtocol = patch.protocol || server.protocol;
     if (nextProtocol === 'stdio') {
       const commandError = stdioCommandError(nextCommand, nextArgs, {
@@ -2243,7 +2247,7 @@ export class GatewayStore {
       });
       if (commandError) return { error: commandError };
     }
-    if (patch.approvedByUser === true) {
+    if (patch.approvedByUser === true || commandOrArgsChanged) {
       server.trustedCommand = nextTrusted;
       server.customCommandApproved = nextCustomApproved;
     }

@@ -280,6 +280,47 @@ networkTest('custom absolute stdio commands need explicit approval and an approv
   expect(fs.existsSync(marker)).toBe(false);
 });
 
+
+networkTest('updating a previously approved custom command does not reuse that approval for a new executable', async () => {
+  const g = await gateway();
+  const githubBin = '/home/box/.local/bin/github-mcp-server';
+  const added = await fetch(`${g.url}/api/v1/servers`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      name: 'approved-bin', protocol: 'stdio', commandOrUrl: githubBin, args: ['stdio'],
+      defaultMode: 'pinned', connectOnStart: false, allowCustomCommand: true,
+    }),
+  });
+  expect(added.ok).toBe(true);
+
+  const update = await fetch(`${g.url}/api/v1/servers/approved-bin`, {
+    method: 'PATCH', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ commandOrUrl: '/bin/bash' }),
+  });
+  expect(update.ok).toBe(false);
+  const state: any = await (await fetch(`${g.url}/api/v1/state`)).json();
+  const server = state.data.servers.find((item: any) => item.id === 'approved-bin');
+  expect(server?.commandOrUrl).toBe(githubBin);
+  expect(state.data.servers.some((item: any) => item.commandOrUrl === '/bin/bash')).toBe(false);
+
+  const trusted = await fetch(`${g.url}/api/v1/servers`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      name: 'trusted-eval', protocol: 'stdio', commandOrUrl: 'node', args: ['-e', 'process.exit(0)'],
+      defaultMode: 'pinned', connectOnStart: false, trustedCommand: true,
+    }),
+  });
+  expect(trusted.ok).toBe(true);
+  const argsUpdate = await fetch(`${g.url}/api/v1/servers/trusted-eval`, {
+    method: 'PATCH', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ args: ['-e', 'process.exit(1)'] }),
+  });
+  expect(argsUpdate.ok).toBe(false);
+  const afterArgs: any = await (await fetch(`${g.url}/api/v1/state`)).json();
+  const evalServer = afterArgs.data.servers.find((item: any) => item.id === 'trusted-eval');
+  expect(JSON.stringify(evalServer?.args)).toBe(JSON.stringify(['-e', 'process.exit(0)']));
+});
+
 async function waitForHitlTicket(url: string, toolName: string, argsNeedle?: string, timeoutMs = 3000) {
   const started = Date.now();
   while (Date.now() - started < timeoutMs) {
