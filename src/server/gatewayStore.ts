@@ -4,6 +4,7 @@ import crypto from 'crypto';
 import path from 'node:path';
 import { RpcError } from './rpcError';
 import { DownstreamMcp } from './downstreamMcp';
+import { assertStdioServerAllowed, stdioCommandError } from './stdioCommandPolicy';
 import { ToolboxLockFile, serverFingerprint, toolFingerprint, unifiedDiff } from './integrity';
 import { metaTools } from './metaTools';
 import { EventEmitter } from 'events';
@@ -1976,7 +1977,17 @@ export class GatewayStore {
     secretRef?: string;
     initialToolName?: string;
     initialToolDesc?: string;
+    trustedCommand?: boolean;
+    allowCustomCommand?: boolean;
+    approvedByUser?: boolean;
   }): { server?: McpServer; error?: string } {
+    if (input.protocol === 'stdio') {
+      const commandError = stdioCommandError(input.commandOrUrl, input.args || [], {
+        trusted: input.approvedByUser === true && input.trustedCommand === true,
+        allowCustomCommand: input.approvedByUser === true && input.allowCustomCommand === true,
+      });
+      if (commandError) return { error: commandError };
+    }
     if (input.protocol !== 'stdio') {
       try { checkOutboundUrl(input.commandOrUrl, input); } catch (error) { return { error: (error as Error).message }; }
     }
@@ -2057,6 +2068,8 @@ export class GatewayStore {
       headers: Object.keys(safeHeaders).length ? safeHeaders : undefined,
       enabled: true,
       connectOnStart: input.connectOnStart ?? true,
+      trustedCommand: input.approvedByUser === true && input.trustedCommand === true,
+      customCommandApproved: input.approvedByUser === true && input.allowCustomCommand === true,
       allowPrivateNetwork: input.allowPrivateNetwork === true,
       latencyMs: Math.floor(10 + Math.random() * 22),
       state: 'ok',
@@ -2091,7 +2104,9 @@ export class GatewayStore {
 
   public importMcpJson(
     rawJson: string,
-    defaultMode: ExposureMode = 'lazy'
+    defaultMode: ExposureMode = 'lazy',
+    approvedByUser = false,
+    approvals: { trustedCommand?: boolean; allowCustomCommand?: boolean } = {}
   ): { addedIds: string[]; skippedIds: string[]; error?: string } {
     if (!rawJson || rawJson.length > 200 * 1024) {
       return { addedIds: [], skippedIds: [], error: 'JSON 内容不能为空且不超过 200KB。' };
@@ -2172,6 +2187,9 @@ export class GatewayStore {
         env,
         headers,
         defaultMode,
+        trustedCommand: approvedByUser && approvals.trustedCommand === true,
+        allowCustomCommand: approvedByUser && approvals.allowCustomCommand === true,
+        approvedByUser,
         initialToolDesc: `通过 mcp.json 导入的 ${cleanId} 服务能力`,
       });
       if (created.server) {
@@ -2206,10 +2224,33 @@ export class GatewayStore {
       enabled?: boolean;
       allowPrivateNetwork?: boolean;
       secretRef?: string;
+      trustedCommand?: boolean;
+      allowCustomCommand?: boolean;
+      approvedByUser?: boolean;
     }
   ): { server?: McpServer; error?: string } {
     const server = this.servers.find((s) => s.id === serverId);
     if (!server) return { error: '未找到指定 MCP Server。' };
+    const nextCommand = patch.commandOrUrl?.trim() || server.commandOrUrl;
+    const nextArgs = Array.isArray(patch.args) ? patch.args.map((a) => String(a)) : (server.args || []);
+    const commandOrArgsChanged = nextCommand !== server.commandOrUrl
+      || JSON.stringify(nextArgs) !== JSON.stringify((server.args || []).map((a) => String(a)));
+    const explicitTrust = patch.approvedByUser === true && typeof patch.trustedCommand === 'boolean' ? patch.trustedCommand : undefined;
+    const explicitCustom = patch.approvedByUser === true && typeof patch.allowCustomCommand === 'boolean' ? patch.allowCustomCommand : undefined;
+    const nextTrusted = explicitTrust !== undefined ? explicitTrust : (commandOrArgsChanged ? false : server.trustedCommand === true);
+    const nextCustomApproved = explicitCustom !== undefined ? explicitCustom : (commandOrArgsChanged ? false : server.customCommandApproved === true);
+    const nextProtocol = patch.protocol || server.protocol;
+    if (nextProtocol === 'stdio') {
+      const commandError = stdioCommandError(nextCommand, nextArgs, {
+        trusted: nextTrusted,
+        allowCustomCommand: nextCustomApproved,
+      });
+      if (commandError) return { error: commandError };
+    }
+    if (patch.approvedByUser === true || commandOrArgsChanged) {
+      server.trustedCommand = nextTrusted;
+      server.customCommandApproved = nextCustomApproved;
+    }
     if ((patch.protocol || server.protocol) !== 'stdio') {
       try { checkOutboundUrl(patch.commandOrUrl || server.commandOrUrl, { allowPrivateNetwork: patch.allowPrivateNetwork ?? server.allowPrivateNetwork }); } catch (error) { return { error: (error as Error).message }; }
     }
@@ -3178,6 +3219,7 @@ export class GatewayStore {
     for (const server of active) {
       try {
         if (server.protocol === 'stdio') {
+          assertStdioServerAllowed(server);
           const tools = await this.downstream.list(server);
           this.acceptDownstreamTools(server, tools);
         } else {
@@ -4542,6 +4584,7 @@ export class GatewayStore {
     // Stage 4: Execute Real Downstream MCP or Demo Fallback
     if (targetServer.origin === 'real') {
       try {
+        if (targetServer.protocol === 'stdio') assertStdioServerAllowed(targetServer);
         const prefix = `${targetServer.id.replace(/-/g, '_')}__`;
         const remoteName =
           targetTool.remoteName ||

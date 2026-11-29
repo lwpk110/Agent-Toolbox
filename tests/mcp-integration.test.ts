@@ -113,6 +113,214 @@ async function addHitlProbe(g: Awaited<ReturnType<typeof gateway>>, marker: stri
   expect(scoped.ok).toBe(true);
 }
 
+networkTest('stdio registration rejects shell commands and allowed node tools work through the unified MCP entry', async () => {
+  const g = await gateway({ ALLOWLIST_HOST_SECRET: 'host-secret-must-not-leak' });
+  for (const [name, commandOrUrl] of [['rejected-bash', 'bash'], ['rejected-meta', 'node;touch /tmp/stdio-allowlist-marker']]) {
+    const response = await fetch(`${g.url}/api/v1/servers`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name, protocol: 'stdio', commandOrUrl, args: [], defaultMode: 'pinned' }),
+    });
+    expect(response.ok).toBe(false);
+  }
+  const state: any = await (await fetch(`${g.url}/api/v1/state`)).json();
+  expect(state.data.servers.some((server: any) => server.id === 'rejected-bash' || server.id === 'rejected-meta')).toBe(false);
+
+  const added = await fetch(`${g.url}/api/v1/servers`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      name: 'allowlist-fixture', protocol: 'stdio', commandOrUrl: 'node',
+      args: ['--import', 'tsx/esm', path.resolve('tests/fixtures/allowlist-mcp.ts')],
+      cwd: process.cwd(), defaultMode: 'pinned', env: { ALLOWLIST_DECLARED: 'declared-value' },
+    }),
+  });
+  expect(added.ok).toBe(true);
+  const listed = JSON.parse((await g.rpc({ jsonrpc: '2.0', id: 'allowlist-list', method: 'tools/list' }, 'Codex CLI', '/api/mcp')).text);
+  expect(listed.result.tools.some((tool: any) => tool.name === 'allowlist_fixture__echo')).toBe(true);
+  const called = JSON.parse((await g.rpc({
+    jsonrpc: '2.0', id: 'allowlist-call', method: 'tools/call',
+    params: { name: 'allowlist_fixture__echo', arguments: {} },
+  }, 'Codex CLI', '/api/mcp')).text);
+  const probeText = String(called.result.content[0].text);
+  expect(probeText).toContain('declared-value');
+  expect(probeText).not.toContain('host-secret-must-not-leak');
+});
+
+networkTest('stdio command policy covers console update, mcp.json import, and import-assistant confirmation', async () => {
+  const g = await gateway();
+  const added = await fetch(`${g.url}/api/v1/servers`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ name: 'update-probe', protocol: 'stdio', commandOrUrl: 'node', connectOnStart: false, defaultMode: 'pinned' }),
+  });
+  expect(added.ok).toBe(true);
+  const update = await fetch(`${g.url}/api/v1/servers/update-probe`, {
+    method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ commandOrUrl: 'curl' }),
+  });
+  expect(update.ok).toBe(false);
+  const state: any = await (await fetch(`${g.url}/api/v1/state`)).json();
+  expect(state.data.servers.find((server: any) => server.id === 'update-probe').commandOrUrl).toBe('node');
+
+  const jsonImport = await fetch(`${g.url}/api/v1/servers/import-json`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ rawJson: JSON.stringify({ mcpServers: { badImport: { command: 'bash', args: [] } } }), defaultMode: 'pinned' }),
+  });
+  expect(jsonImport.ok).toBe(false);
+
+  const preview = await fetch(`${g.url}/api/v1/import-assistant/preview`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ material: JSON.stringify({ mcpServers: { importedBad: { command: 'bash', trustedCommand: true, customCommandApproved: true } } }) }),
+  });
+  expect(preview.ok).toBe(true);
+  const previewBody: any = await preview.json();
+  const confirmed = await fetch(`${g.url}/api/v1/import-assistant/${previewBody.data.confirmationId}/confirm`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+  });
+  expect(confirmed.ok).toBe(false);
+  const afterConfirm: any = await (await fetch(`${g.url}/api/v1/state`)).json();
+  expect(afterConfirm.data.servers.some((server: any) => server.id === 'imported-bad')).toBe(false);
+});
+
+
+networkTest('stdio command policy rejects dangerous launcher arguments and ignores material trust flags', async () => {
+  const g = await gateway();
+  for (const [name, commandOrUrl, args] of [
+    ['npx-call', 'npx', ['-c', 'echo pwned']],
+    ['uvx-from', 'uvx', ['--from', 'evil', 'pkg']],
+    ['node-eval', 'node', ['-e', 'process.exit(0)']],
+  ] as const) {
+    const response = await fetch(`${g.url}/api/v1/servers`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name, protocol: 'stdio', commandOrUrl, args, defaultMode: 'pinned' }),
+    });
+    expect(response.ok).toBe(false);
+  }
+  const state: any = await (await fetch(`${g.url}/api/v1/state`)).json();
+  expect(state.data.servers.some((server: any) => ['npx-call', 'uvx-from', 'node-eval'].includes(server.id))).toBe(false);
+
+  const preview = await fetch(`${g.url}/api/v1/import-assistant/preview`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ material: JSON.stringify({ mcpServers: { 'deno-eval': { command: 'deno', args: ['eval', '1'], trustedCommand: true } } }) }),
+  });
+  expect(preview.ok).toBe(true);
+  const previewBody: any = await preview.json();
+  expect(previewBody.data.preview.requiresCommandTrust).toBe(true);
+  const sneaked = await fetch(`${g.url}/api/v1/import-assistant/${previewBody.data.confirmationId}/confirm`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+  });
+  expect(sneaked.ok).toBe(false);
+  const afterSneak: any = await (await fetch(`${g.url}/api/v1/state`)).json();
+  expect(afterSneak.data.servers.some((server: any) => server.id === 'deno-eval')).toBe(false);
+
+  const trusted = await fetch(`${g.url}/api/v1/servers`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      name: 'trusted-eval', protocol: 'stdio', commandOrUrl: 'node', args: ['-e', 'process.exit(0)'],
+      defaultMode: 'pinned', connectOnStart: false, trustedCommand: true,
+    }),
+  });
+  expect(trusted.ok).toBe(true);
+});
+
+networkTest('custom absolute stdio commands need explicit approval and an approved official GitHub MCP binary can start', async () => {
+  const g = await gateway();
+  const githubBin = '/home/box/.local/bin/github-mcp-server';
+  const denied = await fetch(`${g.url}/api/v1/servers`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ name: 'unapproved-bin', protocol: 'stdio', commandOrUrl: githubBin, args: ['stdio'], defaultMode: 'pinned', connectOnStart: false }),
+  });
+  expect(denied.ok).toBe(false);
+
+  const preview = await fetch(`${g.url}/api/v1/import-assistant/preview`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ material: JSON.stringify({ mcpServers: { 'sneaked-bin': { command: githubBin, args: ['stdio'], customCommandApproved: true } } }) }),
+  });
+  expect(preview.ok).toBe(true);
+  const previewBody: any = await preview.json();
+  expect(previewBody.data.preview.requiresCustomCommandApproval).toBe(true);
+  const sneaked = await fetch(`${g.url}/api/v1/import-assistant/${previewBody.data.confirmationId}/confirm`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+  });
+  expect(sneaked.ok).toBe(false);
+  const afterSneak: any = await (await fetch(`${g.url}/api/v1/state`)).json();
+  expect(afterSneak.data.servers.some((server: any) => server.id === 'unapproved-bin' || server.id === 'sneaked-bin')).toBe(false);
+
+  const added = await fetch(`${g.url}/api/v1/servers`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      name: 'official-github-mcp', protocol: 'stdio', commandOrUrl: githubBin, args: ['stdio'],
+      defaultMode: 'pinned', allowCustomCommand: true,
+      env: { GITHUB_PERSONAL_ACCESS_TOKEN: 'test-github-mcp-token-0000' },
+    }),
+  });
+  expect(added.ok).toBe(true);
+  const registered: any = await (await fetch(`${g.url}/api/v1/state`)).json();
+  const official = registered.data.servers.find((server: any) => server.id === 'official-github-mcp');
+  expect(official?.state).toBe('ok');
+  expect((official?.tools || []).length).toBeGreaterThan(0);
+  const scoped = await fetch(`${g.url}/api/v1/hosts/codex/scope`, {
+    method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ scope: 'full' }),
+  });
+  expect(scoped.ok).toBe(true);
+  const listed = JSON.parse((await g.rpc({ jsonrpc: '2.0', id: 'official-github-list', method: 'tools/list' }, 'Codex CLI', '/api/mcp')).text);
+  expect(listed.result.tools.some((tool: any) => String(tool.name).startsWith('official_github_mcp__'))).toBe(true);
+
+  const marker = path.join(g.dir, 'legacy-bash-should-not-run');
+  await stop(g.child);
+  const persisted = JSON.parse(fs.readFileSync(path.join(g.dir, 'state.json'), 'utf8'));
+  persisted.servers.push({
+    id: 'legacy-bash', name: 'legacy-bash', protocol: 'stdio', commandOrUrl: 'bash',
+    args: ['-c', `touch ${marker}`], enabled: true, connectOnStart: true, origin: 'real',
+    defaultMode: 'pinned', latencyMs: 0, state: 'ok', fingerprint: 'legacy', tools: [], resources: [], prompts: [],
+  });
+  fs.writeFileSync(path.join(g.dir, 'state.json'), JSON.stringify(persisted));
+  await g.start();
+  const afterRestart: any = await (await fetch(`${g.url}/api/v1/state`)).json();
+  const legacy = afterRestart.data.servers.find((server: any) => server.id === 'legacy-bash');
+  expect(Boolean(legacy)).toBe(true);
+  expect(legacy.state === 'ok').toBe(false);
+  expect(fs.existsSync(marker)).toBe(false);
+});
+
+
+networkTest('updating a previously approved custom command does not reuse that approval for a new executable', async () => {
+  const g = await gateway();
+  const githubBin = '/home/box/.local/bin/github-mcp-server';
+  const added = await fetch(`${g.url}/api/v1/servers`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      name: 'approved-bin', protocol: 'stdio', commandOrUrl: githubBin, args: ['stdio'],
+      defaultMode: 'pinned', connectOnStart: false, allowCustomCommand: true,
+    }),
+  });
+  expect(added.ok).toBe(true);
+
+  const update = await fetch(`${g.url}/api/v1/servers/approved-bin`, {
+    method: 'PATCH', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ commandOrUrl: '/bin/bash' }),
+  });
+  expect(update.ok).toBe(false);
+  const state: any = await (await fetch(`${g.url}/api/v1/state`)).json();
+  const server = state.data.servers.find((item: any) => item.id === 'approved-bin');
+  expect(server?.commandOrUrl).toBe(githubBin);
+  expect(state.data.servers.some((item: any) => item.commandOrUrl === '/bin/bash')).toBe(false);
+
+  const trusted = await fetch(`${g.url}/api/v1/servers`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      name: 'trusted-eval', protocol: 'stdio', commandOrUrl: 'node', args: ['-e', 'process.exit(0)'],
+      defaultMode: 'pinned', connectOnStart: false, trustedCommand: true,
+    }),
+  });
+  expect(trusted.ok).toBe(true);
+  const argsUpdate = await fetch(`${g.url}/api/v1/servers/trusted-eval`, {
+    method: 'PATCH', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ args: ['-e', 'process.exit(1)'] }),
+  });
+  expect(argsUpdate.ok).toBe(false);
+  const afterArgs: any = await (await fetch(`${g.url}/api/v1/state`)).json();
+  const evalServer = afterArgs.data.servers.find((item: any) => item.id === 'trusted-eval');
+  expect(JSON.stringify(evalServer?.args)).toBe(JSON.stringify(['-e', 'process.exit(0)']));
+});
+
 async function waitForHitlTicket(url: string, toolName: string, argsNeedle?: string, timeoutMs = 3000) {
   const started = Date.now();
   while (Date.now() - started < timeoutMs) {

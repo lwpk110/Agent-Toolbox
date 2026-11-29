@@ -99,6 +99,8 @@ export interface McpServer {
   commandOrUrl: string;
   cwd?: string;
   connectOnStart?: boolean;
+  trustedCommand?: boolean;
+  customCommandApproved?: boolean;
   args?: string[];
   env?: Record<string, string>;
   headers?: Record<string, string>;

@@ -6,6 +6,7 @@ import type {
   McpServer,
   McpToolAnnotations,
 } from '../types/toolbox';
+import { assertStdioServerAllowed } from './stdioCommandPolicy';
 
 export interface DownstreamDiscoveredTool {
   remoteName: string;
@@ -58,25 +59,16 @@ class StdioMcpConnection {
     private readonly env: Record<string, string>
   ) {}
 
-  private needsWindowsShell(cmd: string): boolean {
-    if (process.platform !== 'win32') return false;
-    const trimmed = cmd.trim();
-    if (/\.exe$/i.test(trimmed)) return false;
-    // Bare commands like npx, uvx, pnpm or .cmd/.bat shims require shell on Windows
-    return /\.(cmd|bat)$/i.test(trimmed) || !/[\\/]/.test(trimmed);
-  }
-
   private ensureProcess(): void {
     if (this.child && !this.child.killed && this.child.exitCode === null) {
       return;
     }
 
-    const useShell = this.needsWindowsShell(this.command);
-    const mergedEnv = { ...process.env, ...this.env };
+    const mergedEnv = { ...(process.env.PATH ? { PATH: process.env.PATH } : {}), ...this.env };
     this.child = spawn(this.command, this.args, {
       stdio: ['pipe', 'pipe', 'pipe'],
       env: mergedEnv,
-      shell: useShell,
+      shell: false,
       windowsHide: true,
     });
 
@@ -364,6 +356,7 @@ export class DownstreamPool {
     server: McpServer,
     resolvedEnv: Record<string, string>
   ): StdioMcpConnection {
+    assertStdioServerAllowed({ ...server, args: server.args || [] });
     const signature = JSON.stringify({
       cmd: server.commandOrUrl,
       args: server.args || [],

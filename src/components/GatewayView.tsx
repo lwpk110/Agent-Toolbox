@@ -75,10 +75,13 @@ interface GatewayViewProps {
     initialToolName?: string;
     initialToolDesc?: string;
     allowPrivateNetwork?: boolean;
+    trustedCommand?: boolean;
+    allowCustomCommand?: boolean;
   }) => Promise<void>;
   onImportMcpJson: (
     rawJson: string,
-    defaultMode: ExposureMode
+    defaultMode: ExposureMode,
+    approvals?: { trustedCommand?: boolean; allowCustomCommand?: boolean }
   ) => Promise<{ addedIds: string[]; skippedIds: string[] }>;
   onUpdateServer: (
     serverId: string,
@@ -91,6 +94,8 @@ interface GatewayViewProps {
       enabled?: boolean;
       secretRef?: string;
       allowPrivateNetwork?: boolean;
+      trustedCommand?: boolean;
+      allowCustomCommand?: boolean;
     }
   ) => Promise<void>;
   onDeleteServer: (serverId: string, serverName: string) => Promise<void>;
@@ -130,6 +135,8 @@ export function GatewayView({
   // Add MCP JSON import fields
   const [rawMcpJson, setRawMcpJson] = useState(SAMPLE_MCP_JSON);
   const [jsonDefaultMode, setJsonDefaultMode] = useState<ExposureMode>('lazy');
+  const [jsonTrustedCommand, setJsonTrustedCommand] = useState(false);
+  const [jsonAllowCustomCommand, setJsonAllowCustomCommand] = useState(false);
 
   // Add / Edit MCP Server form fields
   const [srvName, setSrvName] = useState('');
@@ -142,6 +149,8 @@ export function GatewayView({
   const [srvSecret, setSrvSecret] = useState('');
   const [srvTool, setSrvTool] = useState('');
   const [srvAllowPrivate, setSrvAllowPrivate] = useState(false);
+  const [srvTrustedCommand, setSrvTrustedCommand] = useState(false);
+  const [srvAllowCustomCommand, setSrvAllowCustomCommand] = useState(false);
   const [formErr, setFormErr] = useState('');
 
   const quarantinedServers = state.servers.filter((s) => s.state === 'quarantined');
@@ -182,6 +191,8 @@ export function GatewayView({
     setSrvSecret('');
     setSrvTool('');
     setSrvAllowPrivate(false);
+    setSrvTrustedCommand(false);
+    setSrvAllowCustomCommand(false);
     setAddOpen(true);
   };
 
@@ -195,6 +206,8 @@ export function GatewayView({
     setSrvHeadersText(formatKeyValLines(s.headers));
     setSrvSecret(s.secretRef || '');
     setSrvAllowPrivate(s.allowPrivateNetwork === true);
+    setSrvTrustedCommand(s.trustedCommand === true);
+    setSrvAllowCustomCommand(s.customCommandApproved === true);
   };
 
   const handleAddSubmit = async () => {
@@ -206,7 +219,7 @@ export function GatewayView({
           setFormErr('请粘贴标准 mcp.json 内容。');
           return;
         }
-        const res = await onImportMcpJson(rawMcpJson, jsonDefaultMode);
+        const res = await onImportMcpJson(rawMcpJson, jsonDefaultMode, { trustedCommand: jsonTrustedCommand, allowCustomCommand: jsonAllowCustomCommand });
         const nextExpanded: Record<string, boolean> = {};
         res.addedIds.forEach((id) => {
           nextExpanded[id] = true;
@@ -233,6 +246,8 @@ export function GatewayView({
           secretRef: srvSecret || undefined,
           initialToolName: srvTool || undefined,
           allowPrivateNetwork: srvProto !== 'stdio' ? srvAllowPrivate : undefined,
+          trustedCommand: srvProto === 'stdio' ? srvTrustedCommand : undefined,
+          allowCustomCommand: srvProto === 'stdio' ? srvAllowCustomCommand : undefined,
         });
         setExpanded((prev) => ({ ...prev, [srvName.trim().toLowerCase()]: true }));
         setAddOpen(false);
@@ -265,6 +280,8 @@ export function GatewayView({
         headers: srvProto !== 'stdio' ? parseKeyValLines(srvHeadersText) || {} : {},
         secretRef: srvSecret.trim(),
         allowPrivateNetwork: srvProto !== 'stdio' ? srvAllowPrivate : undefined,
+        trustedCommand: srvProto === 'stdio' ? srvTrustedCommand : undefined,
+        allowCustomCommand: srvProto === 'stdio' ? srvAllowCustomCommand : undefined,
       });
       setEditTarget(null);
     } catch (err) {
@@ -917,6 +934,10 @@ export function GatewayView({
                 <option value="pinned">Pinned（常驻暴露）</option>
               </select>
             </div>
+            <div className="field">
+              <label><input type="checkbox" checked={jsonTrustedCommand} onChange={e => setJsonTrustedCommand(e.target.checked)} /> 信任导入服务的危险启动参数</label>
+              <label><input type="checkbox" checked={jsonAllowCustomCommand} onChange={e => setJsonAllowCustomCommand(e.target.checked)} /> 批准导入服务的自定义绝对路径</label>
+            </div>
           </>
         ) : (
           <>
@@ -961,6 +982,7 @@ export function GatewayView({
                   onChange={(e) => setSrvCmd(e.target.value)}
                   placeholder={srvProto === 'stdio' ? 'npx' : 'https://mcp.example.com/sse'}
                 />
+                {srvProto === 'stdio' && <small>仅填写可执行文件；启动参数在下方单独填写。</small>}
               </div>
               <div className="field">
                 <label htmlFor="srvArgs">
@@ -987,6 +1009,10 @@ export function GatewayView({
                 )}
               </div>
             </div>
+            {srvProto === 'stdio' && <div className="field">
+              <label><input type="checkbox" checked={srvTrustedCommand} onChange={e => setSrvTrustedCommand(e.target.checked)} /> 信任此启动器的危险参数</label>
+              <label><input type="checkbox" checked={srvAllowCustomCommand} onChange={e => setSrvAllowCustomCommand(e.target.checked)} /> 批准自定义绝对路径</label>
+            </div>}
             {srvProto === 'stdio' ? (
               <div className="field">
                 <label htmlFor="srvEnv">环境变量 (KEY=VALUE，每行一条，支持 vault://)</label>
@@ -1111,6 +1137,10 @@ export function GatewayView({
                 value={srvArgs}
                 onChange={(e) => setSrvArgs(e.target.value)}
               />
+            </div>
+            <div className="field">
+              <label><input type="checkbox" checked={srvTrustedCommand} onChange={e => setSrvTrustedCommand(e.target.checked)} /> 信任此启动器的危险参数</label>
+              <label><input type="checkbox" checked={srvAllowCustomCommand} onChange={e => setSrvAllowCustomCommand(e.target.checked)} /> 批准自定义绝对路径</label>
             </div>
             <div className="field">
               <label htmlFor="editEnv">环境变量 (KEY=VALUE，每行一条)</label>
