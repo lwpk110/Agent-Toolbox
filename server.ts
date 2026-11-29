@@ -3,6 +3,7 @@ import { stdioRequiresCommandTrust, stdioRequiresCustomCommandApproval } from '.
 import { mcpToken } from './src/server/mcpCredentials';
 import express from 'express';
 import crypto from 'node:crypto';
+import zlib from 'node:zlib';
 import { handleMcpMessage, rpcError } from './src/server/mcpHandler';
 import fs from 'fs';
 import path from 'path';
@@ -102,6 +103,12 @@ function sendErr(res: express.Response, status: number, code: string, message: s
 type PendingImport = {
   kind: 'server' | 'skill';
   payload: Record<string, unknown>;
+  registryPackage?: {
+    registryType: string;
+    identifier?: string;
+    version?: string;
+    fileSha256?: string;
+  };
 };
 
 const pendingImports = new Map<string, PendingImport>();
@@ -248,6 +255,18 @@ function parseImportMaterial(material: string) {
   throw new Error('请提供有效的 mcp.json 物料，或包含 SKILL.md 的 Skill 包。');
 }
 
+function registryPackageFromEntry(raw: unknown): PendingImport['registryPackage'] {
+  const entry = (raw as any)?.server || raw || {};
+  const pkg = Array.isArray(entry.packages) ? entry.packages[0] : undefined;
+  if (!pkg) return undefined;
+  return {
+    registryType: String(pkg.registryType || ''),
+    identifier: typeof pkg.identifier === 'string' ? pkg.identifier : undefined,
+    version: typeof pkg.version === 'string' ? pkg.version : typeof entry.version === 'string' ? entry.version : undefined,
+    fileSha256: typeof pkg.fileSha256 === 'string' ? pkg.fileSha256 : undefined,
+  };
+}
+
 function materialFromRegistryEntry(raw: unknown): string {
   const entry = (raw as any)?.server || raw || {};
   const remote = Array.isArray(entry.remotes) ? entry.remotes[0] : undefined;
@@ -259,18 +278,156 @@ function materialFromRegistryEntry(raw: unknown): string {
   if (endpoint) {
     return JSON.stringify({ mcpServers: { [name]: { url: endpoint, transport, env, allowPrivateNetwork: entry.allowPrivateNetwork === true } } });
   }
-  const command = pkg?.runtimeHint || (pkg?.registryType === 'npm' ? 'npx' : 'npx');
+  if (!pkg) throw new Error('Registry entry contains no installable package or remote.');
+  const registryType = String(pkg?.registryType || '');
+  const identifier = typeof pkg?.identifier === 'string' ? pkg.identifier : '';
+  const version = typeof pkg?.version === 'string' ? pkg.version : typeof entry.version === 'string' ? entry.version : '';
+  const packageArguments = (pkg?.packageArguments || []).map((item: any) => (typeof item === 'string' ? item : item?.value)).filter(Boolean);
+  let command = 'node';
   let args: string[] = [];
-  if (Array.isArray(pkg?.args) && pkg.args.length) {
-    args = pkg.args;
-  } else if (pkg?.identifier) {
-    args = [
-      ...(command === 'npx' || pkg.registryType === 'npm' ? ['-y'] : []),
-      pkg.identifier,
-      ...((pkg.packageArguments || []).map((item: any) => (typeof item === 'string' ? item : item?.value)).filter(Boolean)),
-    ];
+  if (registryType === 'npm') {
+    command = 'npx';
+    args = ['-y', `${identifier}${version ? `@${version}` : ''}`, ...packageArguments];
+  } else if (registryType === 'pypi') {
+    command = 'uvx';
+    args = [`${identifier}${version ? `==${version}` : ''}`, ...packageArguments];
   }
   return JSON.stringify({ mcpServers: { [name]: { command, args, env } } });
+}
+
+function safeZipEntries(archive: Buffer): Map<string, Buffer> {
+  const minEocd = Math.max(0, archive.length - 65_557);
+  let eocd = -1;
+  for (let offset = archive.length - 22; offset >= minEocd; offset--) {
+    if (archive.readUInt32LE(offset) === 0x06054b50 && offset + 22 + archive.readUInt16LE(offset + 20) === archive.length) { eocd = offset; break; }
+  }
+  if (eocd < 0) throw new Error('MCPB artifact is not a valid ZIP archive.');
+  if (archive.readUInt16LE(eocd + 4) !== 0 || archive.readUInt16LE(eocd + 6) !== 0 || archive.readUInt16LE(eocd + 8) !== archive.readUInt16LE(eocd + 10)) {
+    throw new Error('Multi-disk MCPB ZIP archives are not supported.');
+  }
+  const count = archive.readUInt16LE(eocd + 10);
+  const directorySize = archive.readUInt32LE(eocd + 12);
+  let cursor = archive.readUInt32LE(eocd + 16);
+  if (count === 0xffff || directorySize === 0xffffffff || cursor === 0xffffffff || cursor + directorySize > eocd) {
+    throw new Error('MCPB ZIP64 archives are not supported.');
+  }
+  if (count > 1000) throw new Error('MCPB archive contains too many files.');
+  const files = new Map<string, Buffer>();
+  const directoryStart = cursor;
+  let totalBytes = 0;
+  for (let index = 0; index < count; index++) {
+    if (cursor + 46 > archive.length || archive.readUInt32LE(cursor) !== 0x02014b50) throw new Error('MCPB archive has an invalid ZIP directory.');
+    const flags = archive.readUInt16LE(cursor + 8);
+    const method = archive.readUInt16LE(cursor + 10);
+    const crc = archive.readUInt32LE(cursor + 16);
+    const compressedSize = archive.readUInt32LE(cursor + 20);
+    const uncompressedSize = archive.readUInt32LE(cursor + 24);
+    const filenameLength = archive.readUInt16LE(cursor + 28);
+    const extraLength = archive.readUInt16LE(cursor + 30);
+    const commentLength = archive.readUInt16LE(cursor + 32);
+    const externalAttributes = archive.readUInt32LE(cursor + 38);
+    const localOffset = archive.readUInt32LE(cursor + 42);
+    const filename = archive.subarray(cursor + 46, cursor + 46 + filenameLength).toString('utf8');
+    cursor += 46 + filenameLength + extraLength + commentLength;
+    if (flags & 1) throw new Error('Encrypted MCPB archives are not supported.');
+    const unixMode = externalAttributes >>> 16;
+    const fileType = unixMode & 0xf000;
+    if (fileType === 0xa000 || (fileType && fileType !== 0x8000 && fileType !== 0x4000)) throw new Error('MCPB archive contains an unsupported file type.');
+    const normalized = filename.replace(/\\/g, '/');
+    if (!normalized || normalized.includes('\0') || normalized.startsWith('/') || /^[a-z]:/i.test(normalized) || normalized.split('/').some(part => part === '..' || part === '.')) {
+      if (normalized.endsWith('/')) continue;
+      throw new Error('MCPB archive contains an unsafe path.');
+    }
+    if (normalized.endsWith('/')) continue;
+    if (files.has(normalized)) throw new Error('MCPB archive contains duplicate paths.');
+    if (uncompressedSize > 25 * 1024 * 1024 || (totalBytes += uncompressedSize) > 100 * 1024 * 1024) throw new Error('MCPB archive is too large.');
+    if (localOffset + 30 > archive.length || archive.readUInt32LE(localOffset) !== 0x04034b50) throw new Error('MCPB archive has an invalid file entry.');
+    const localNameLength = archive.readUInt16LE(localOffset + 26);
+    const localExtraLength = archive.readUInt16LE(localOffset + 28);
+    if (archive.subarray(localOffset + 30, localOffset + 30 + localNameLength).toString('utf8') !== filename) throw new Error('MCPB archive has inconsistent file names.');
+    const dataOffset = localOffset + 30 + localNameLength + localExtraLength;
+    if (dataOffset + compressedSize > archive.length) throw new Error('MCPB archive has a truncated file entry.');
+    const compressed = archive.subarray(dataOffset, dataOffset + compressedSize);
+    let contents: Buffer;
+    if (method === 0) contents = Buffer.from(compressed);
+    else if (method === 8) contents = zlib.inflateRawSync(compressed, { maxOutputLength: 25 * 1024 * 1024 });
+    else throw new Error('MCPB archive uses an unsupported compression method.');
+    if (contents.length !== uncompressedSize || crc32(contents) !== crc) throw new Error('MCPB archive failed its ZIP integrity check.');
+    files.set(normalized, contents);
+  }
+  if (cursor !== directoryStart + directorySize) throw new Error('MCPB archive has an invalid ZIP directory size.');
+  return files;
+}
+
+function crc32(data: Buffer): number {
+  const table = crc32Table;
+  let crc = 0xffffffff;
+  for (const byte of data) {
+    crc = (crc >>> 8) ^ table[(crc ^ byte) & 0xff];
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+const crc32Table = Uint32Array.from({ length: 256 }, (_, value) => {
+  let crc = value;
+  for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ ((crc & 1) ? 0xedb88320 : 0);
+  return crc >>> 0;
+});
+
+async function installRegistryMcpb(pending: PendingImport, approvals: { trustedCommand: boolean; allowCustomCommand: boolean }) {
+  const pkg = pending.registryPackage;
+  if (!pkg?.identifier) throw new Error('MCPB package is missing its artifact URL.');
+  if (!pkg.fileSha256 || !/^[a-f0-9]{64}$/i.test(pkg.fileSha256)) throw new Error('MCPB package is missing a valid fileSha256; confirmation was rejected.');
+  const allowPrivateNetwork = process.env.TOOLBOX_MCP_REGISTRY_ALLOW_PRIVATE === 'true';
+  await validateOutboundUrl(pkg.identifier, { allowPrivateNetwork });
+  const response = await guardedFetch(pkg.identifier, { headers: { 'user-agent': 'Agent-Toolbox' } }, { allowPrivateNetwork });
+  if (!response.ok) throw new Error(`MCPB artifact download failed (${response.status}).`);
+  const artifact = Buffer.from(await response.arrayBuffer());
+  const actualHash = crypto.createHash('sha256').update(artifact).digest('hex');
+  if (actualHash.toLowerCase() !== pkg.fileSha256.toLowerCase()) throw new Error('MCPB artifact fileSha256 mismatch; confirmation was rejected.');
+
+  const files = safeZipEntries(artifact);
+  const manifestBytes = files.get('manifest.json');
+  if (!manifestBytes) throw new Error('MCPB artifact does not contain manifest.json.');
+  let manifest: any;
+  try { manifest = JSON.parse(manifestBytes.toString('utf8')); }
+  catch { throw new Error('MCPB artifact contains an invalid manifest.json.'); }
+  const config = manifest?.server?.mcp_config;
+  if (!config || typeof config.command !== 'string' || (config.args !== undefined && !Array.isArray(config.args))) throw new Error('MCPB manifest does not declare a supported server command.');
+  const basePayload = pending.payload;
+  const packageRoot = path.join(path.dirname(path.resolve(process.env.TOOLBOX_DATA_FILE || './data/gateway-state.json')), 'mcpb');
+  const installDir = path.join(packageRoot, `${String(basePayload.name)}-${crypto.randomUUID()}`);
+  fs.mkdirSync(packageRoot, { recursive: true, mode: 0o700 });
+  if (fs.lstatSync(packageRoot).isSymbolicLink()) throw new Error('MCPB install path must not be a symbolic link.');
+  fs.mkdirSync(installDir, { mode: 0o700 });
+  let registeredServerId: string | undefined;
+  try {
+    for (const [relativePath, contents] of files) {
+      const target = path.resolve(installDir, relativePath);
+      if (!target.startsWith(`${installDir}${path.sep}`)) throw new Error('MCPB archive contains an unsafe path.');
+      fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
+      fs.writeFileSync(target, contents, { mode: 0o600, flag: 'wx' });
+    }
+    const args = (config.args || []).map((arg: unknown) => String(arg).replaceAll('${__dirname}', installDir));
+    const env = Object.fromEntries(Object.entries(config.env || {}).map(([key, value]) => [key, String(value ?? '').replaceAll('${__dirname}', installDir)]));
+    const result = gatewayStore.addServer({
+      name: String(basePayload.name), protocol: 'stdio', commandOrUrl: config.command,
+      args, env, cwd: installDir, defaultMode: 'pinned', connectOnStart: false,
+      trustedCommand: approvals.trustedCommand, allowCustomCommand: approvals.allowCustomCommand, approvedByUser: true,
+      initialToolDesc: `通过已校验的 MCPB 包导入 ${String(basePayload.name)} 服务能力`,
+    });
+    if (result.error) throw new Error(result.error);
+    registeredServerId = result.server?.id;
+    if (result.server) await gatewayStore.refreshMcpTools(result.server.id);
+    return result;
+  } catch (error) {
+    if (registeredServerId) {
+      try { gatewayStore.deleteServer(registeredServerId); } catch { /* Continue removing the extracted artifact. */ }
+    }
+    fs.rmSync(installDir, { recursive: true, force: true });
+    try { fs.rmdirSync(packageRoot); } catch { /* Keep other verified packages. */ }
+    throw error;
+  }
 }
 
 async function readRemoteMaterial(repoUrl: string, allowPrivateNetwork: boolean): Promise<string> {
@@ -306,20 +463,28 @@ app.post('/api/v1/import-assistant/preview', async (req, res) => {
   try {
     const allowPrivateNetwork = req.body?.allowPrivateNetwork === true;
     let material = typeof req.body?.material === 'string' ? req.body.material : '';
+    let registryPackage: PendingImport['registryPackage'];
     if (req.body?.registryEntry) {
       material = materialFromRegistryEntry(req.body.registryEntry);
+      const entry = (req.body.registryEntry as any)?.server || req.body.registryEntry;
+      const remote = Array.isArray(entry?.remotes) ? entry.remotes[0] : undefined;
+      if (!remote?.url && !entry?.url) registryPackage = registryPackageFromEntry(req.body.registryEntry);
     } else if (req.body?.repoUrl) {
       material = await readRemoteMaterial(String(req.body.repoUrl), allowPrivateNetwork);
     }
     const parsed = parseImportMaterial(material);
+    const previewData = parsed.preview as Record<string, unknown>;
+    if (registryPackage && parsed.kind === 'server') {
+      previewData.registryPackage = { ...registryPackage };
+    }
     if (parsed.kind === 'server' && parsed.payload.protocol !== 'stdio') {
       await validateOutboundUrl(String(parsed.payload.commandOrUrl), {
         allowPrivateNetwork: parsed.payload.allowPrivateNetwork === true,
       });
     }
     const confirmationId = crypto.randomUUID();
-    pendingImports.set(confirmationId, { kind: parsed.kind, payload: parsed.payload });
-    sendOk(res, { confirmationId, preview: parsed.preview });
+    pendingImports.set(confirmationId, { kind: parsed.kind, payload: parsed.payload, registryPackage });
+    sendOk(res, { confirmationId, preview: previewData });
   } catch (error) {
     sendErr(res, 400, 'IMPORT_PREVIEW_FAILED', (error as Error).message);
   }
@@ -351,9 +516,46 @@ app.post('/api/v1/import-assistant/:id/confirm', async (req, res) => {
   }
   let result: any;
   if (pending.kind === 'server') {
-    const payload = { ...pending.payload, trustedCommand: req.body?.trustedCommand === true, allowCustomCommand: req.body?.allowCustomCommand === true, approvedByUser: true };
-    result = gatewayStore.addServer(payload as any);
-    if (result.server) await gatewayStore.refreshMcpTools(result.server.id);
+    const approvals = { trustedCommand: req.body?.trustedCommand === true, allowCustomCommand: req.body?.allowCustomCommand === true };
+    try {
+      if (pending.registryPackage) {
+        const pkg = pending.registryPackage;
+        if (pkg.registryType === 'mcpb') {
+          result = await installRegistryMcpb(pending, approvals);
+        } else if (pkg.registryType === 'npm' || pkg.registryType === 'pypi') {
+          if (!pkg.identifier || !pkg.version) throw new Error(`${pkg.registryType} Registry package requires an identifier and version to install safely.`);
+          const validIdentifier = pkg.registryType === 'npm'
+            ? /^(?:@[a-z0-9._~-]+\/)?[a-z0-9][a-z0-9._~-]*$/i.test(pkg.identifier)
+            : /^[a-z0-9][a-z0-9._-]*$/i.test(pkg.identifier);
+          const validVersion = pkg.registryType === 'npm'
+            ? /^\d+\.\d+\.\d+(?:-[0-9a-z.-]+)?(?:\+[0-9a-z.-]+)?$/i.test(pkg.version)
+            : /^\d+(?:[.!+_-][0-9a-z]+)*(?:\.[0-9a-z]+)*$/i.test(pkg.version);
+          if (!validIdentifier || !validVersion) throw new Error(`${pkg.registryType} Registry package identifier or version is invalid.`);
+          const pinnedIdentifier = pkg.registryType === 'npm' ? `${pkg.identifier}@${pkg.version}` : `${pkg.identifier}==${pkg.version}`;
+          const expectedCommand = pkg.registryType === 'npm' ? 'npx' : 'uvx';
+          const expectedArgs = Array.isArray(pending.payload.args) ? pending.payload.args as string[] : [];
+          const validPlan = pkg.registryType === 'npm' ? expectedArgs[0] === '-y' && expectedArgs[1] === pinnedIdentifier : expectedArgs[0] === pinnedIdentifier;
+          if (pending.payload.commandOrUrl !== expectedCommand || !validPlan) {
+            throw new Error('Registry package install plan is invalid.');
+          }
+          result = gatewayStore.addServer({ ...pending.payload, ...approvals, approvedByUser: true } as any);
+          if (result.server) await gatewayStore.refreshMcpTools(result.server.id);
+        } else if (pkg.registryType === 'oci') {
+          throw new Error('OCI Registry packages cannot be installed safely by this gateway.');
+        } else if (pkg.registryType === 'nuget' || pkg.registryType === 'cargo') {
+          throw new Error(`${pkg.registryType} Registry packages cannot be installed safely with the current stdio command allowlist.`);
+        } else {
+          throw new Error(`Registry package type "${pkg.registryType || 'unknown'}" cannot be installed safely.`);
+        }
+      } else {
+        const payload = { ...pending.payload, ...approvals, approvedByUser: true };
+        result = gatewayStore.addServer(payload as any);
+        if (result.server) await gatewayStore.refreshMcpTools(result.server.id);
+      }
+    } catch (error) {
+      sendErr(res, 400, 'IMPORT_CONFIRM_FAILED', (error as Error).message);
+      return;
+    }
   } else {
     result = gatewayStore.createSkill(pending.payload as any);
   }

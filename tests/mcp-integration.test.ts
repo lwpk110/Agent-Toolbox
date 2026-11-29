@@ -76,6 +76,62 @@ async function gateway(extraEnv: Record<string, string> = {}) {
   return { dir, child, start, url, rpc, logs: () => logs };
 }
 
+const crcTable = Uint32Array.from({ length: 256 }, (_, value) => {
+  let crc = value;
+  for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ ((crc & 1) ? 0xedb88320 : 0);
+  return crc >>> 0;
+});
+function fixtureCrc32(data: Buffer) {
+  let crc = 0xffffffff;
+  for (const byte of data) crc = (crc >>> 8) ^ crcTable[(crc ^ byte) & 0xff];
+  return (crc ^ 0xffffffff) >>> 0;
+}
+function mcpbFixture() {
+  const contents = new Map([
+    ['manifest.json', Buffer.from(JSON.stringify({
+      manifest_version: '0.2', name: 'integrity-fixture', version: '1.0.0',
+      server: { type: 'node', entry_point: 'server.js', mcp_config: { command: 'node', args: ['${__dirname}/server.js'], env: {} } },
+    }))],
+    ['server.js', Buffer.from('process.exit(0);')],
+  ]);
+  const local: Buffer[] = [];
+  const central: Buffer[] = [];
+  let offset = 0;
+  for (const [filename, data] of contents) {
+    const name = Buffer.from(filename);
+    const crc = fixtureCrc32(data);
+    const localHeader = Buffer.alloc(30);
+    localHeader.writeUInt32LE(0x04034b50, 0);
+    localHeader.writeUInt16LE(20, 4);
+    localHeader.writeUInt32LE(crc, 14);
+    localHeader.writeUInt32LE(data.length, 18);
+    localHeader.writeUInt32LE(data.length, 22);
+    localHeader.writeUInt16LE(name.length, 26);
+    local.push(localHeader, name, data);
+
+    const centralHeader = Buffer.alloc(46);
+    centralHeader.writeUInt32LE(0x02014b50, 0);
+    centralHeader.writeUInt16LE((3 << 8) | 20, 4);
+    centralHeader.writeUInt16LE(20, 6);
+    centralHeader.writeUInt32LE(crc, 16);
+    centralHeader.writeUInt32LE(data.length, 20);
+    centralHeader.writeUInt32LE(data.length, 24);
+    centralHeader.writeUInt16LE(name.length, 28);
+    centralHeader.writeUInt32LE(0x81a40000, 38);
+    centralHeader.writeUInt32LE(offset, 42);
+    central.push(centralHeader, name);
+    offset += localHeader.length + name.length + data.length;
+  }
+  const centralBytes = Buffer.concat(central);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(contents.size, 8);
+  end.writeUInt16LE(contents.size, 10);
+  end.writeUInt32LE(centralBytes.length, 12);
+  end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...local, centralBytes, end]);
+}
+
 networkTest('unauthenticated tools/list on /api/mcp is rejected', async () => {
   const g = await gateway();
   const response = await fetch(`${g.url}/api/mcp`, {
@@ -1042,7 +1098,7 @@ networkTest('searching an injected Registry entry reuses preview and confirm reg
   const registry = http.createServer((_req, res) => {
     hits += 1;
     res.setHeader('content-type', 'application/json');
-    res.end(JSON.stringify({ servers: [{ server: { name: 'registry_probe', packages: [{ runtimeHint: 'node', args: ['server.js'], environmentVariables: [] }] } }] }));
+    res.end(JSON.stringify({ servers: [{ server: { name: 'registry_probe', version: '1.0.0', packages: [{ registryType: 'npm', identifier: '@demo/registry-probe', version: '1.0.0', runtimeHint: 'node', environmentVariables: [] }] } }] }));
   });
   await new Promise<void>(resolve => registry.listen(0, '127.0.0.1', resolve));
   try {
@@ -1071,6 +1127,170 @@ networkTest('searching an injected Registry entry reuses preview and confirm reg
     const state = await (await fetch(`${g.url}/api/v1/state`)).json() as any;
     expect(state.data.servers.some((server: any) => server.id === 'registry-probe')).toBe(true);
   } finally { await new Promise<void>(resolve => registry.close(() => resolve())); }
+});
+
+networkTest('Registry MCPB hash mismatch fails confirmation without registering or leaving an artifact', async () => {
+  const http = await import('node:http');
+  let artifactHits = 0;
+  const artifact = Buffer.from('unverified MCPB fixture');
+  const server = http.createServer((_req, res) => {
+    artifactHits += 1;
+    res.setHeader('content-type', 'application/octet-stream');
+    res.end(artifact);
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const artifactUrl = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}/fixture.mcpb`;
+    const g = await gateway({ TOOLBOX_MCP_REGISTRY_ALLOW_PRIVATE: 'true' });
+    const preview = await fetch(`${g.url}/api/v1/import-assistant/preview`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ registryEntry: {
+        name: 'registry_mcpb_mismatch',
+        packages: [{ registryType: 'mcpb', identifier: artifactUrl, version: '1.0.0', fileSha256: '0'.repeat(64), transport: { type: 'stdio' } }],
+      } }),
+    });
+    expect(preview.ok).toBe(true);
+    const previewBody: any = await preview.json();
+    expect(previewBody.data.preview.registryPackage.registryType).toBe('mcpb');
+    expect(previewBody.data.preview.registryPackage.identifier).toBe(artifactUrl);
+    expect(previewBody.data.preview.registryPackage.version).toBe('1.0.0');
+    expect(previewBody.data.preview.registryPackage.fileSha256).toBe('0'.repeat(64));
+    expect(fs.existsSync(path.join(g.dir, 'mcpb'))).toBe(false);
+    const confirmed = await fetch(`${g.url}/api/v1/import-assistant/${previewBody.data.confirmationId}/confirm`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+    });
+    expect(confirmed.ok).toBe(false);
+    expect(artifactHits).toBe(1);
+    const state: any = await (await fetch(`${g.url}/api/v1/state`)).json();
+    expect(state.data.servers.some((item: any) => item.id === 'registry-mcpb-mismatch')).toBe(false);
+    expect(fs.existsSync(path.join(g.dir, 'mcpb'))).toBe(false);
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+networkTest('Registry MCPB verifies and registers only after confirm, and rejects missing or guarded hashes', async () => {
+  const http = await import('node:http');
+  let artifactHits = 0;
+  const artifact = mcpbFixture();
+  const server = http.createServer((_req, res) => {
+    artifactHits += 1;
+    res.setHeader('content-type', 'application/octet-stream');
+    res.end(artifact);
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const artifactUrl = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}/fixture.mcpb`;
+    const hash = crypto.createHash('sha256').update(artifact).digest('hex');
+    const g = await gateway({ TOOLBOX_MCP_REGISTRY_ALLOW_PRIVATE: 'true' });
+    const makePreview = (name: string, fileSha256?: string) => fetch(`${g.url}/api/v1/import-assistant/preview`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ registryEntry: {
+        name,
+        packages: [{ registryType: 'mcpb', identifier: artifactUrl, version: '1.0.0', ...(fileSha256 ? { fileSha256 } : {}), transport: { type: 'stdio' } }],
+      } }),
+    });
+
+    const matchingPreview = await makePreview('registry_mcpb_matching', hash);
+    expect(matchingPreview.ok).toBe(true);
+    const matchingBody: any = await matchingPreview.json();
+    expect(matchingBody.data.preview.registryPackage.registryType).toBe('mcpb');
+    expect(matchingBody.data.preview.registryPackage.identifier).toBe(artifactUrl);
+    expect(matchingBody.data.preview.registryPackage.version).toBe('1.0.0');
+    expect(matchingBody.data.preview.registryPackage.fileSha256).toBe(hash);
+    expect(fs.existsSync(path.join(g.dir, 'mcpb'))).toBe(false);
+    const matchingConfirm = await fetch(`${g.url}/api/v1/import-assistant/${matchingBody.data.confirmationId}/confirm`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+    });
+    expect(matchingConfirm.ok).toBe(true);
+    const matchingState: any = await (await fetch(`${g.url}/api/v1/state`)).json();
+    const installed = matchingState.data.servers.find((item: any) => item.id === 'registry-mcpb-matching');
+    expect(Boolean(installed)).toBe(true);
+    expect(installed.commandOrUrl).toBe('node');
+    expect(installed.connectOnStart).toBe(false);
+    expect(fs.existsSync(path.join(installed.cwd, 'manifest.json'))).toBe(true);
+    expect(artifactHits).toBe(1);
+
+    const missingHashPreview = await makePreview('registry_mcpb_missing_hash');
+    expect(missingHashPreview.ok).toBe(true);
+    const missingHashBody: any = await missingHashPreview.json();
+    expect(missingHashBody.data.preview.registryPackage.registryType).toBe('mcpb');
+    const missingHashConfirm = await fetch(`${g.url}/api/v1/import-assistant/${missingHashBody.data.confirmationId}/confirm`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+    });
+    expect(missingHashConfirm.ok).toBe(false);
+    expect(artifactHits).toBe(1);
+    const afterMissing: any = await (await fetch(`${g.url}/api/v1/state`)).json();
+    expect(afterMissing.data.servers.some((item: any) => item.id === 'registry-mcpb-missing-hash')).toBe(false);
+
+    const deniedGateway = await gateway();
+    const deniedPreview = await fetch(`${deniedGateway.url}/api/v1/import-assistant/preview`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ registryEntry: {
+        name: 'registry_mcpb_denied',
+        packages: [{ registryType: 'mcpb', identifier: artifactUrl, version: '1.0.0', fileSha256: hash }],
+      } }),
+    });
+    expect(deniedPreview.ok).toBe(true);
+    const deniedBody: any = await deniedPreview.json();
+    const deniedConfirm = await fetch(`${deniedGateway.url}/api/v1/import-assistant/${deniedBody.data.confirmationId}/confirm`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+    });
+    expect(deniedConfirm.ok).toBe(false);
+    expect(artifactHits).toBe(1);
+    const deniedState: any = await (await fetch(`${deniedGateway.url}/api/v1/state`)).json();
+    expect(deniedState.data.servers.some((item: any) => item.id === 'registry-mcpb-denied')).toBe(false);
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+networkTest('Registry packages pin npm and PyPI launchers and fail closed for OCI, NuGet, and Cargo', async () => {
+  const g = await gateway();
+  const packages = [
+    { name: 'registry-npm-probe', pkg: { registryType: 'npm', identifier: '@demo/mcp-server', version: '1.2.3', runtimeHint: 'node' }, expectedCommand: 'npx', expectedArgs: ['-y', '@demo/mcp-server@1.2.3'] },
+    { name: 'registry-pypi-probe', pkg: { registryType: 'pypi', identifier: 'demo-mcp-server', version: '2.3.4', runtimeHint: 'npx' }, expectedCommand: 'uvx', expectedArgs: ['demo-mcp-server==2.3.4'] },
+  ];
+  for (const item of packages) {
+    const preview = await fetch(`${g.url}/api/v1/import-assistant/preview`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ registryEntry: { name: item.name, version: item.pkg.version, packages: [item.pkg] } }),
+    });
+    expect(preview.ok).toBe(true);
+    const previewBody: any = await preview.json();
+    expect(previewBody.data.preview.registryPackage.registryType).toBe(item.pkg.registryType);
+    expect(previewBody.data.preview.registryPackage.identifier).toBe(item.pkg.identifier);
+    expect(previewBody.data.preview.registryPackage.version).toBe(item.pkg.version);
+    expect(previewBody.data.preview.commandOrUrl).toBe(item.expectedCommand);
+    const confirmed = await fetch(`${g.url}/api/v1/import-assistant/${previewBody.data.confirmationId}/confirm`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+    });
+    expect(confirmed.ok).toBe(true);
+    const state: any = await (await fetch(`${g.url}/api/v1/state`)).json();
+    const server = state.data.servers.find((candidate: any) => candidate.id === item.name);
+    expect(server.commandOrUrl).toBe(item.expectedCommand);
+    expect(server.args).toEqual(item.expectedArgs);
+    expect(server.connectOnStart).toBe(false);
+  }
+
+  for (const registryType of ['oci', 'nuget', 'cargo']) {
+    const name = `registry-${registryType}-probe`;
+    const preview = await fetch(`${g.url}/api/v1/import-assistant/preview`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ registryEntry: { name, version: '1.0.0', packages: [{ registryType, identifier: `${name}-package`, version: '1.0.0', runtimeHint: 'npx' }] } }),
+    });
+    expect(preview.ok).toBe(true);
+    const previewBody: any = await preview.json();
+    expect(previewBody.data.preview.registryPackage.registryType).toBe(registryType);
+    const confirmed = await fetch(`${g.url}/api/v1/import-assistant/${previewBody.data.confirmationId}/confirm`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+    });
+    expect(confirmed.ok).toBe(false);
+    const error: any = await confirmed.json();
+    expect(error.error.message).toContain('cannot be installed safely');
+    const state: any = await (await fetch(`${g.url}/api/v1/state`)).json();
+    expect(state.data.servers.some((item: any) => item.id === name)).toBe(false);
+  }
 });
 
 networkTest('gateway still starts and accepts material import when the official Registry is unavailable', async () => {
