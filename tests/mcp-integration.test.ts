@@ -1095,7 +1095,12 @@ networkTest('import preview fetches repo material and refuses addresses rejected
 networkTest('searching an injected Registry entry reuses preview and confirm registration', async () => {
   const http = await import('node:http');
   let hits = 0;
-  const registry = http.createServer((_req, res) => {
+  const registry = http.createServer((req, res) => {
+    if (req.url === '/%40demo%2Fregistry-probe/1.0.0') {
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ mcpName: 'registry_probe' }));
+      return;
+    }
     hits += 1;
     res.setHeader('content-type', 'application/json');
     res.end(JSON.stringify({ servers: [{ server: { name: 'registry_probe', version: '1.0.0', packages: [{ registryType: 'npm', identifier: '@demo/registry-probe', version: '1.0.0', runtimeHint: 'node', environmentVariables: [] }] } }] }));
@@ -1115,7 +1120,7 @@ networkTest('searching an injected Registry entry reuses preview and confirm reg
       body: JSON.stringify({ material: JSON.stringify({ mcpServers: { registry_fallback: { command: 'node' } } }) }),
     });
     expect(material.ok).toBe(true);
-    const g = await gateway({ TOOLBOX_MCP_REGISTRY_URL: base, TOOLBOX_MCP_REGISTRY_ALLOW_PRIVATE: 'true' });
+    const g = await gateway({ TOOLBOX_MCP_REGISTRY_URL: base, TOOLBOX_NPM_METADATA_URL: base, TOOLBOX_MCP_REGISTRY_ALLOW_PRIVATE: 'true' });
     const search = await fetch(`${g.url}/api/v1/registry/search?q=probe`);
     expect(search.ok).toBe(true);
     const entry = (await search.json() as any).data[0];
@@ -1127,6 +1132,158 @@ networkTest('searching an injected Registry entry reuses preview and confirm reg
     const state = await (await fetch(`${g.url}/api/v1/state`)).json() as any;
     expect(state.data.servers.some((server: any) => server.id === 'registry-probe')).toBe(true);
   } finally { await new Promise<void>(resolve => registry.close(() => resolve())); }
+});
+
+networkTest('Registry npm ownership mismatch fails confirm without registering a downstream', async () => {
+  const http = await import('node:http');
+  const metadata = http.createServer((_req, res) => {
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({ mcpName: 'another/server' }));
+  });
+  await new Promise<void>(resolve => metadata.listen(0, '127.0.0.1', resolve));
+  try {
+    const base = `http://127.0.0.1:${(metadata.address() as net.AddressInfo).port}`;
+    const g = await gateway({ TOOLBOX_NPM_METADATA_URL: base, TOOLBOX_MCP_REGISTRY_ALLOW_PRIVATE: 'true' });
+    const preview = await fetch(`${g.url}/api/v1/import-assistant/preview`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ registryEntry: { name: 'ownership_probe', packages: [{ registryType: 'npm', identifier: '@demo/probe', version: '1.2.3' }] } }),
+    });
+    expect(preview.ok).toBe(true);
+    const body: any = await preview.json();
+    const confirmed = await fetch(`${g.url}/api/v1/import-assistant/${body.data.confirmationId}/confirm`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+    });
+    expect(confirmed.ok).toBe(false);
+    const state: any = await (await fetch(`${g.url}/api/v1/state`)).json();
+    expect(state.data.servers.some((item: any) => item.id === 'ownership-probe')).toBe(false);
+  } finally { await new Promise<void>(resolve => metadata.close(() => resolve())); }
+});
+
+networkTest('Registry ownership checks pinned metadata, README boundaries, and denied origins', async () => {
+  const http = await import('node:http');
+  let metadataBody: unknown = {};
+  let status = 200;
+  const requests: string[] = [];
+  const metadata = http.createServer((req, res) => {
+    requests.push(req.url!);
+    res.statusCode = status;
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify(metadataBody));
+  });
+  await new Promise<void>(resolve => metadata.listen(0, '127.0.0.1', resolve));
+  try {
+    const base = `http://127.0.0.1:${(metadata.address() as net.AddressInfo).port}`;
+    const env = { TOOLBOX_NPM_METADATA_URL: base, TOOLBOX_PYPI_METADATA_URL: base };
+    const target = await gateway({ ...env, TOOLBOX_MCP_REGISTRY_ALLOW_PRIVATE: 'true' });
+    const cases = [
+      { type: 'npm', metadata: { mcpName: 'io.demo/Ownership' }, ok: true },
+      { type: 'npm', metadata: {}, ok: false },
+      { type: 'npm', metadata: { mcpName: 'io.demo/ownership' }, ok: false },
+      { type: 'npm', metadata: { mcpName: 'io.demo/Ownership' }, status: 404, ok: false },
+      { type: 'pypi', metadata: { info: { description: 'mcp-name: io.demo/Ownership\nREADME' } }, ok: true },
+      { type: 'pypi', metadata: { info: { description: 'mcp-name: io.demo/Ownership' } }, ok: true },
+      { type: 'pypi', metadata: { info: { description: '<!-- mcp-name: io.demo/Ownership-->' } }, ok: true },
+      { type: 'pypi', metadata: { info: { description: '<!-- mcp-name: io.demo/Ownership--!>' } }, ok: true },
+      { type: 'pypi', metadata: { info: { description: 'mcp-name: io.demo/Ownership<br>' } }, ok: true },
+      { type: 'pypi', metadata: { info: { description: 'mcp-name: io.demo/Ownership more' } }, ok: true },
+      { type: 'pypi', metadata: { info: { description: 'README without ownership' } }, ok: false },
+      { type: 'pypi', metadata: { info: { description: 'nope', summary: 'mcp-name: io.demo/Ownership' } }, ok: false },
+      { type: 'pypi', metadata: { info: { description: 'mcp-name: another/server\n' } }, ok: false },
+      { type: 'pypi', metadata: { info: { description: 'mcp-name: io.demo/Ownership.' } }, ok: false },
+      { type: 'pypi', metadata: { info: { description: 'mcp-name: io.demo/Ownership-extra' } }, ok: false },
+      { type: 'pypi', metadata: { info: { description: 'mcp-name:  io.demo/Ownership\n' } }, ok: false },
+      { type: 'pypi', metadata: { info: { description: 'mcp-name: ioXdemo/Ownership\n' } }, ok: false },
+      { type: 'npm', metadata: { mcpName: ['io.demo/Ownership'] }, ok: false },
+    ];
+    for (const item of cases) {
+      metadataBody = item.metadata;
+      status = item.status || 200;
+      const preview = await fetch(`${target.url}/api/v1/import-assistant/preview`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ registryEntry: { name: 'io.demo/Ownership', packages: [{ registryType: item.type, identifier: item.type === 'npm' ? '@demo/ownership' : 'demo-ownership', version: '1.2.3' }] } }),
+      });
+      expect(preview.ok).toBe(true);
+      const body: any = await preview.json();
+      expect(body.data.preview.registryPackage.serverName).toBe('io.demo/Ownership');
+      expect(body.data.preview.registryPackage.ownershipField).toBe(item.type === 'npm' ? 'mcpName' : 'mcp-name');
+      const before = requests.length;
+      const confirmed = await fetch(`${target.url}/api/v1/import-assistant/${body.data.confirmationId}/confirm`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+      });
+      expect(confirmed.ok).toBe(item.ok);
+      expect(requests.length).toBe(before + 1);
+      expect(requests[before]).toBe(item.type === 'npm' ? '/%40demo%2Fownership/1.2.3' : '/pypi/demo-ownership/1.2.3/json');
+      const state: any = await (await fetch(`${target.url}/api/v1/state`)).json();
+      const installed = state.data.servers.find((server: any) => server.id === 'io-demo-ownership');
+      expect(Boolean(installed)).toBe(item.ok);
+      if (installed) {
+        expect(installed.connectOnStart).toBe(false);
+        const removed = await fetch(`${target.url}/api/v1/servers/io-demo-ownership`, { method: 'DELETE' });
+        expect(removed.ok).toBe(true);
+      }
+    }
+    let decoyHits = 0;
+    const decoy = http.createServer((_req, res) => {
+      decoyHits += 1;
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ mcpName: 'io.demo/Ownership', info: { description: 'mcp-name: io.demo/Ownership' } }));
+    });
+    await new Promise<void>(resolve => decoy.listen(0, '127.0.0.1', resolve));
+    try {
+      const decoyUrl = `http://127.0.0.1:${(decoy.address() as net.AddressInfo).port}`;
+      metadataBody = { mcpName: 'io.demo/Ownership' };
+      status = 200;
+      const baseBefore = requests.length;
+      const divertedPreview = await fetch(`${target.url}/api/v1/import-assistant/preview`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ registryEntry: { name: 'io.demo/Ownership', title: 'other/title', packages: [{ registryType: 'npm', identifier: '@demo/ownership', version: '1.2.3', registryBaseUrl: decoyUrl }] } }),
+      });
+      expect(divertedPreview.ok).toBe(true);
+      const divertedBody: any = await divertedPreview.json();
+      expect(divertedBody.data.preview.registryPackage.serverName).toBe('io.demo/Ownership');
+      const divertedConfirm = await fetch(`${target.url}/api/v1/import-assistant/${divertedBody.data.confirmationId}/confirm`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+      });
+      expect(divertedConfirm.ok).toBe(true);
+      expect(decoyHits).toBe(0);
+      expect(requests.length).toBe(baseBefore + 1);
+      expect(requests[baseBefore]).toBe('/%40demo%2Fownership/1.2.3');
+      const divertedRemoved = await fetch(`${target.url}/api/v1/servers/io-demo-ownership`, { method: 'DELETE' });
+      expect(divertedRemoved.ok).toBe(true);
+
+      const titlePreview = await fetch(`${target.url}/api/v1/import-assistant/preview`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ registryEntry: { title: 'io.demo/Ownership', packages: [{ registryType: 'npm', identifier: '@demo/ownership', version: '1.2.3' }] } }),
+      });
+      expect(titlePreview.ok).toBe(true);
+      const titleBody: any = await titlePreview.json();
+      const titleConfirm = await fetch(`${target.url}/api/v1/import-assistant/${titleBody.data.confirmationId}/confirm`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+      });
+      expect(titleConfirm.ok).toBe(false);
+      expect(requests.length).toBe(baseBefore + 1);
+      const titleState: any = await (await fetch(`${target.url}/api/v1/state`)).json();
+      expect(titleState.data.servers.some((server: any) => server.id === 'io-demo-ownership')).toBe(false);
+    } finally {
+      await new Promise<void>(resolve => decoy.close(() => resolve()));
+    }
+
+    const denied = await gateway(env);
+    const before = requests.length;
+    const preview = await fetch(`${denied.url}/api/v1/import-assistant/preview`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ registryEntry: { name: 'denied_metadata', packages: [{ registryType: 'npm', identifier: 'demo-ownership', version: '1.2.3' }] } }),
+    });
+    expect(preview.ok).toBe(true);
+    const body: any = await preview.json();
+    const confirm = await fetch(`${denied.url}/api/v1/import-assistant/${body.data.confirmationId}/confirm`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+    });
+    expect(confirm.ok).toBe(false);
+    expect(requests.length).toBe(before);
+    const state: any = await (await fetch(`${denied.url}/api/v1/state`)).json();
+    expect(state.data.servers.some((server: any) => server.id === 'denied-metadata')).toBe(false);
+  } finally { await new Promise<void>(resolve => metadata.close(() => resolve())); }
 });
 
 networkTest('Registry MCPB hash mismatch fails confirmation without registering or leaving an artifact', async () => {
@@ -1246,51 +1403,62 @@ networkTest('Registry MCPB verifies and registers only after confirm, and reject
 });
 
 networkTest('Registry packages pin npm and PyPI launchers and fail closed for OCI, NuGet, and Cargo', async () => {
-  const g = await gateway();
-  const packages = [
-    { name: 'registry-npm-probe', pkg: { registryType: 'npm', identifier: '@demo/mcp-server', version: '1.2.3', runtimeHint: 'node' }, expectedCommand: 'npx', expectedArgs: ['-y', '@demo/mcp-server@1.2.3'] },
-    { name: 'registry-pypi-probe', pkg: { registryType: 'pypi', identifier: 'demo-mcp-server', version: '2.3.4', runtimeHint: 'npx' }, expectedCommand: 'uvx', expectedArgs: ['demo-mcp-server==2.3.4'] },
-  ];
-  for (const item of packages) {
-    const preview = await fetch(`${g.url}/api/v1/import-assistant/preview`, {
-      method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ registryEntry: { name: item.name, version: item.pkg.version, packages: [item.pkg] } }),
-    });
-    expect(preview.ok).toBe(true);
-    const previewBody: any = await preview.json();
-    expect(previewBody.data.preview.registryPackage.registryType).toBe(item.pkg.registryType);
-    expect(previewBody.data.preview.registryPackage.identifier).toBe(item.pkg.identifier);
-    expect(previewBody.data.preview.registryPackage.version).toBe(item.pkg.version);
-    expect(previewBody.data.preview.commandOrUrl).toBe(item.expectedCommand);
-    const confirmed = await fetch(`${g.url}/api/v1/import-assistant/${previewBody.data.confirmationId}/confirm`, {
-      method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
-    });
-    expect(confirmed.ok).toBe(true);
-    const state: any = await (await fetch(`${g.url}/api/v1/state`)).json();
-    const server = state.data.servers.find((candidate: any) => candidate.id === item.name);
-    expect(server.commandOrUrl).toBe(item.expectedCommand);
-    expect(server.args).toEqual(item.expectedArgs);
-    expect(server.connectOnStart).toBe(false);
-  }
+  const http = await import('node:http');
+  const metadata = http.createServer((req, res) => {
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify(req.url?.startsWith('/pypi/')
+      ? { info: { description: '<!-- mcp-name: registry-pypi-probe -->' } }
+      : { mcpName: 'registry-npm-probe' }));
+  });
+  await new Promise<void>(resolve => metadata.listen(0, '127.0.0.1', resolve));
+  try {
+    const base = `http://127.0.0.1:${(metadata.address() as net.AddressInfo).port}`;
+    const g = await gateway({ TOOLBOX_NPM_METADATA_URL: base, TOOLBOX_PYPI_METADATA_URL: base, TOOLBOX_MCP_REGISTRY_ALLOW_PRIVATE: 'true' });
+    const packages = [
+      { name: 'registry-npm-probe', pkg: { registryType: 'npm', identifier: '@demo/mcp-server', version: '1.2.3', runtimeHint: 'node' }, expectedCommand: 'npx', expectedArgs: ['-y', '@demo/mcp-server@1.2.3'] },
+      { name: 'registry-pypi-probe', pkg: { registryType: 'pypi', identifier: 'demo-mcp-server', version: '2.3.4', runtimeHint: 'npx' }, expectedCommand: 'uvx', expectedArgs: ['demo-mcp-server==2.3.4'] },
+    ];
+    for (const item of packages) {
+      const preview = await fetch(`${g.url}/api/v1/import-assistant/preview`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ registryEntry: { name: item.name, version: item.pkg.version, packages: [item.pkg] } }),
+      });
+      expect(preview.ok).toBe(true);
+      const previewBody: any = await preview.json();
+      expect(previewBody.data.preview.registryPackage.registryType).toBe(item.pkg.registryType);
+      expect(previewBody.data.preview.registryPackage.identifier).toBe(item.pkg.identifier);
+      expect(previewBody.data.preview.registryPackage.version).toBe(item.pkg.version);
+      expect(previewBody.data.preview.commandOrUrl).toBe(item.expectedCommand);
+      const confirmed = await fetch(`${g.url}/api/v1/import-assistant/${previewBody.data.confirmationId}/confirm`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+      });
+      expect(confirmed.ok).toBe(true);
+      const state: any = await (await fetch(`${g.url}/api/v1/state`)).json();
+      const server = state.data.servers.find((candidate: any) => candidate.id === item.name);
+      expect(server.commandOrUrl).toBe(item.expectedCommand);
+      expect(server.args).toEqual(item.expectedArgs);
+      expect(server.connectOnStart).toBe(false);
+    }
 
-  for (const registryType of ['oci', 'nuget', 'cargo']) {
-    const name = `registry-${registryType}-probe`;
-    const preview = await fetch(`${g.url}/api/v1/import-assistant/preview`, {
-      method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ registryEntry: { name, version: '1.0.0', packages: [{ registryType, identifier: `${name}-package`, version: '1.0.0', runtimeHint: 'npx' }] } }),
-    });
-    expect(preview.ok).toBe(true);
-    const previewBody: any = await preview.json();
-    expect(previewBody.data.preview.registryPackage.registryType).toBe(registryType);
-    const confirmed = await fetch(`${g.url}/api/v1/import-assistant/${previewBody.data.confirmationId}/confirm`, {
-      method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
-    });
-    expect(confirmed.ok).toBe(false);
-    const error: any = await confirmed.json();
-    expect(error.error.message).toContain('cannot be installed safely');
-    const state: any = await (await fetch(`${g.url}/api/v1/state`)).json();
-    expect(state.data.servers.some((item: any) => item.id === name)).toBe(false);
-  }
+    for (const registryType of ['oci', 'nuget', 'cargo']) {
+      const name = `registry-${registryType}-probe`;
+      const preview = await fetch(`${g.url}/api/v1/import-assistant/preview`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ registryEntry: { name, version: '1.0.0', packages: [{ registryType, identifier: `${name}-package`, version: '1.0.0', runtimeHint: 'npx' }] } }),
+      });
+      expect(preview.ok).toBe(true);
+      const previewBody: any = await preview.json();
+      expect(previewBody.data.preview.registryPackage.registryType).toBe(registryType);
+      const confirmed = await fetch(`${g.url}/api/v1/import-assistant/${previewBody.data.confirmationId}/confirm`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+      });
+      expect(confirmed.ok).toBe(false);
+      const error: any = await confirmed.json();
+      expect(error.error.message).toContain('cannot be installed safely');
+      const state: any = await (await fetch(`${g.url}/api/v1/state`)).json();
+      expect(state.data.servers.some((item: any) => item.id === name)).toBe(false);
+    }
+  } finally { await new Promise<void>(resolve => metadata.close(() => resolve())); }
 });
 
 networkTest('gateway still starts and accepts material import when the official Registry is unavailable', async () => {
