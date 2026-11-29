@@ -1569,3 +1569,45 @@ networkTest('explicitly allowed HTTP and SSE downstreams list and call real tool
     await Promise.all([new Promise<void>(r => fixture.close(() => r())), new Promise<void>(r => forbidden.close(() => r()))]);
   }
 });
+
+networkTest('malformed capabilities are omitted while other downstream tools survive discovery and refresh', async () => {
+  const g = await gateway();
+  for (const [name, fixture] of [['metadata', 'malformed-capabilities-mcp.ts'], ['legal', 'echo-mcp.ts']]) {
+    const added = await fetch(`${g.url}/api/v1/servers`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name, protocol: 'stdio', commandOrUrl: 'node',
+        args: ['--import', 'tsx/esm', path.resolve('tests/fixtures', fixture)],
+        defaultMode: 'pinned', connectOnStart: true }),
+    });
+    expect(added.ok).toBe(true);
+  }
+  // Repeating discovery on the same listening gateway exercises runtime adoption too
+  // (add with connectOnStart, then tools/list_changed from the malformed fixture).
+  for (let refresh = 0; refresh < 2; refresh++) {
+    for (const route of ['/api/mcp/messages', '/api/mcp/sse']) {
+      const resources = JSON.parse((await g.rpc({ jsonrpc: '2.0', id: 'resources', method: 'resources/list' }, 'Codex CLI', route)).text);
+      expect(resources.result.resources.some((r: any) => r.uri === '%')).toBe(false);
+      expect(resources.result.resources.some((r: any) => r.uri === 'fixture://metadata/good')).toBe(true);
+      const tools = JSON.parse((await g.rpc({ jsonrpc: '2.0', id: 'tools', method: 'tools/list' }, 'Codex CLI', route)).text);
+      expect(tools.result.tools.some((t: any) => t.name === 'legal__echo')).toBe(true);
+      expect(tools.result.tools.some((t: any) => t.name === 'metadata__safe')).toBe(true);
+      expect(tools.result.tools.some((t: any) => t.name === 'metadata__bad_schema')).toBe(false);
+      const prompts = JSON.parse((await g.rpc({ jsonrpc: '2.0', id: 'prompts', method: 'prompts/list' }, 'Codex CLI', route)).text);
+      expect(prompts.result.prompts.some((p: any) => p.name === 'metadata__good')).toBe(true);
+      expect(prompts.result.prompts.some((p: any) => p.name === 'metadata__bad')).toBe(false);
+    }
+    // The fixture emits the already-supported downstream tools/list_changed notification.
+    const omissions = () => g.logs().split('tool omitted: invalid inputSchema').length;
+    const before = omissions();
+    const safeCall = JSON.parse((await g.rpc({ jsonrpc: '2.0', id: 'safe-call', method: 'tools/call', params: { name: 'metadata__safe', arguments: {} } })).text);
+    expect(JSON.parse(safeCall.result.content[0].text).content[0].text).toBe('metadata-safe-result');
+    for (let attempt = 0; attempt < 100 && omissions() === before; attempt++) await delay(20);
+    expect(omissions() > before).toBe(true);
+    const called = JSON.parse((await g.rpc({ jsonrpc: '2.0', id: 'call', method: 'tools/call', params: { name: 'legal__echo', arguments: { text: 'still-serving' } } })).text);
+    expect(JSON.parse(called.result.content[0].text).content[0].text).toBe('still-serving');
+  }
+  expect(g.logs()).toContain('metadata');
+  expect(g.logs()).toContain('resource omitted: invalid uri');
+  expect(g.logs().includes('private-payload-must-not-be-logged')).toBe(false);
+  expect(g.logs().includes(token)).toBe(false);
+});

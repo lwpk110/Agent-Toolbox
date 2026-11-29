@@ -1,3 +1,6 @@
+import { validatedCapabilities } from './capabilityMetadata';
+import { mapDiscoveredPrompts, mapDiscoveredResources } from './downstreamPool';
+import type { McpPrompt, McpResource } from '../types/toolbox';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { writeSync } from 'node:fs';
 import { createInterface } from 'node:readline';
@@ -17,6 +20,8 @@ class StdioSession {
   private sequence = 0;
   private failed?: RpcError;
   private pending = new Map<number, { resolve: (result: any) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }>();
+  private resourceList = false;
+  private promptList = false;
   readonly ready: Promise<void>;
 
   constructor(server: McpServer, onDisconnect: () => void, onToolsChanged: () => void) {
@@ -56,6 +61,8 @@ class StdioSession {
       protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'agent-toolbox', version: '0.0.0' },
     }).then(result => {
       if (!result?.serverInfo || !result.capabilities || !['2025-06-18', '2025-03-26', '2024-11-05'].includes(result.protocolVersion)) throw new Error('invalid initialize response');
+      this.resourceList = Boolean(result.capabilities.resources);
+      this.promptList = Boolean(result.capabilities.prompts);
       this.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
     }).catch(error => { fail(`handshake failed: ${String(error)}`); throw this.failed; });
   }
@@ -68,6 +75,23 @@ class StdioSession {
         this.pending.delete(id);
         reject(new RpcError(-32006, `Downstream timeout: ${method}`));
         this.close();
+      }, Number(process.env.TOOLBOX_DOWNSTREAM_TIMEOUT_MS) || 30000);
+      this.pending.set(id, { resolve, reject, timer });
+      this.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    });
+  }
+
+  listsResources() { return this.resourceList; }
+  listsPrompts() { return this.promptList; }
+
+  // Optional lists must not disconnect the session on timeout or a malformed reply.
+  requestOptional(method: string, params: unknown): Promise<any> {
+    if (this.failed) return Promise.reject(this.failed);
+    const id = ++this.sequence;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new RpcError(-32006, `Downstream timeout: ${method}`));
       }, Number(process.env.TOOLBOX_DOWNSTREAM_TIMEOUT_MS) || 30000);
       this.pending.set(id, { resolve, reject, timer });
       this.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
@@ -104,8 +128,33 @@ export class DownstreamMcp {
 
   async list(server: McpServer): Promise<DownstreamTool[]> {
     const result = await (await this.session(server)).request('tools/list', {});
-    if (!Array.isArray(result?.tools) || result.tools.some((t: any) => typeof t?.name !== 'string' || !t.inputSchema || t.inputSchema.type !== 'object')) throw new RpcError(-32006, 'Invalid downstream tools/list result');
-    return result.tools;
+    if (!Array.isArray(result?.tools)) throw new RpcError(-32006, 'Invalid downstream tools/list result');
+    return validatedCapabilities(server.id, 'tool', result.tools);
+  }
+
+  /** Best-effort. A downstream that does not list resources/prompts must not isolate the service. */
+  async listResources(server: McpServer): Promise<McpResource[] | undefined> {
+    try {
+      const session = await this.session(server);
+      if (!session.listsResources()) return undefined;
+      const result = await session.requestOptional('resources/list', {});
+      if (result == null || typeof result !== 'object' || Array.isArray(result)) return undefined;
+      return mapDiscoveredResources(result as Record<string, unknown>, server.id);
+    } catch {
+      return undefined;
+    }
+  }
+
+  async listPrompts(server: McpServer): Promise<McpPrompt[] | undefined> {
+    try {
+      const session = await this.session(server);
+      if (!session.listsPrompts()) return undefined;
+      const result = await session.requestOptional('prompts/list', {});
+      if (result == null || typeof result !== 'object' || Array.isArray(result)) return undefined;
+      return mapDiscoveredPrompts(result as Record<string, unknown>, server.id);
+    } catch {
+      return undefined;
+    }
   }
 
   async call(server: McpServer, name: string, args: Record<string, unknown>) {
