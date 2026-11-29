@@ -270,14 +270,16 @@ export default function App() {
     initialToolName?: string;
     initialToolDesc?: string;
     allowPrivateNetwork?: boolean;
+    trustedCommand?: boolean;
+    allowCustomCommand?: boolean;
   }) => {
     const next = await api.addServer(payload);
     setState(next);
     showToast(`已接入 MCP Server：${payload.name}`);
   };
 
-  const handleImportMcpJson = async (rawJson: string, defaultMode: ExposureMode) => {
-    const res = await api.importMcpJson(rawJson, defaultMode);
+  const handleImportMcpJson = async (rawJson: string, defaultMode: ExposureMode, approvals?: { trustedCommand?: boolean; allowCustomCommand?: boolean }) => {
+    const res = await api.importMcpJson(rawJson, defaultMode, approvals);
     setState(res.data);
     const skipText = res.skippedIds.length ? `（跳过 ${res.skippedIds.length} 个重复项）` : '';
     showToast(`已导入 ${res.addedIds.length} 个 MCP Server${skipText}`);
@@ -295,6 +297,8 @@ export default function App() {
       enabled?: boolean;
       secretRef?: string;
       allowPrivateNetwork?: boolean;
+      trustedCommand?: boolean;
+      allowCustomCommand?: boolean;
     }
   ) => {
     const next = await api.updateServer(serverId, patch);

@@ -3,6 +3,7 @@ import { writeSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import type { McpServer } from '../types/toolbox';
 import { RpcError } from './rpcError';
+import { assertStdioServerAllowed } from './stdioCommandPolicy';
 
 export interface DownstreamTool {
   name: string;
@@ -19,8 +20,9 @@ class StdioSession {
   readonly ready: Promise<void>;
 
   constructor(server: McpServer, onDisconnect: () => void, onToolsChanged: () => void) {
+    assertStdioServerAllowed(server);
     this.child = spawn(server.commandOrUrl, server.args || [], {
-      cwd: server.cwd, env: { ...process.env, ...server.env }, stdio: ['pipe', 'pipe', 'pipe'],
+      cwd: server.cwd, env: { ...(process.env.PATH ? { PATH: process.env.PATH } : {}), ...server.env }, stdio: ['pipe', 'pipe', 'pipe'], shell: false,
     });
     const fail = (reason: string) => {
       if (this.failed) return;

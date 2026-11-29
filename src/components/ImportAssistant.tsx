@@ -11,6 +11,8 @@ export function ImportAssistant({ onState }: { onState: (state: GatewayStateSnap
   const [preview, setPreview] = useState<any>();
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [trustedCommand, setTrustedCommand] = useState(false);
+  const [allowCustomCommand, setAllowCustomCommand] = useState(false);
 
   async function submit(input: { material?: string; repoUrl?: string; registryEntry?: unknown }) {
     setError('');
@@ -97,14 +99,20 @@ export function ImportAssistant({ onState }: { onState: (state: GatewayStateSnap
           <div style={{ borderTop: '1px solid var(--line)', paddingTop: 12 }}>
             <h3>{preview.preview.name}</h3>
             <pre style={{ whiteSpace: 'pre-wrap' }}>{JSON.stringify(preview.preview, null, 2)}</pre>
+            {preview.preview.protocol === 'stdio' && <div style={{ display: 'grid', gap: 8, marginBottom: 12 }}>
+              {preview.preview.requiresCommandTrust && <label><input type="checkbox" checked={trustedCommand} onChange={e => setTrustedCommand(e.target.checked)} /> 信任此启动器的危险参数</label>}
+              {preview.preview.requiresCustomCommandApproval && <label><input type="checkbox" checked={allowCustomCommand} onChange={e => setAllowCustomCommand(e.target.checked)} /> 批准此自定义绝对路径</label>}
+            </div>}
             <button
               className="btn primary"
               disabled={busy}
               onClick={async () => {
                 setBusy(true);
                 try {
-                  onState(await api.confirmImport(preview.confirmationId));
+                  onState(await api.confirmImport(preview.confirmationId, { trustedCommand, allowCustomCommand }));
                   setPreview(undefined);
+                  setTrustedCommand(false);
+                  setAllowCustomCommand(false);
                   setMaterial('');
                   setRepoUrl('');
                 } catch (e) {

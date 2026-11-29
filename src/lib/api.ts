@@ -38,10 +38,10 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }).then((r) => r.data),
-  confirmImport: (confirmationId: string) =>
+  confirmImport: (confirmationId: string, approvals: { trustedCommand?: boolean; allowCustomCommand?: boolean } = {}) =>
     requestJson<{ ok: true; data: GatewayStateSnapshot }>(
       `/api/v1/import-assistant/${encodeURIComponent(confirmationId)}/confirm`,
-      { method: 'POST', body: '{}' },
+      { method: 'POST', body: JSON.stringify(approvals) },
     ).then((r) => r.data),
   searchRegistry: (query: string) =>
     requestJson<{ ok: true; data: any[] }>(`/api/v1/registry/search?q=${encodeURIComponent(query)}`).then((r) => r.data),
@@ -82,12 +82,12 @@ export const api = {
       body: JSON.stringify({ config }),
     }).then((r) => r.data),
 
-  importMcpJson: (rawJson: string, defaultMode: ExposureMode) =>
+  importMcpJson: (rawJson: string, defaultMode: ExposureMode, approvals: { trustedCommand?: boolean; allowCustomCommand?: boolean } = {}) =>
     requestJson<{ ok: true; addedIds: string[]; skippedIds: string[]; data: GatewayStateSnapshot }>(
       '/api/v1/servers/import-json',
       {
         method: 'POST',
-        body: JSON.stringify({ rawJson, defaultMode }),
+        body: JSON.stringify({ rawJson, defaultMode, ...approvals }),
       }
     ),
 
@@ -103,6 +103,8 @@ export const api = {
     initialToolName?: string;
     initialToolDesc?: string;
     allowPrivateNetwork?: boolean;
+    trustedCommand?: boolean;
+    allowCustomCommand?: boolean;
   }) =>
     requestJson<{ ok: true; data: GatewayStateSnapshot }>('/api/v1/servers', {
       method: 'POST',
@@ -120,6 +122,8 @@ export const api = {
       enabled?: boolean;
       secretRef?: string;
       allowPrivateNetwork?: boolean;
+      trustedCommand?: boolean;
+      allowCustomCommand?: boolean;
     }
   ) =>
     requestJson<{ ok: true; data: GatewayStateSnapshot }>(`/api/v1/servers/${encodeURIComponent(serverId)}`, {

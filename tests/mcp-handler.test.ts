@@ -133,7 +133,7 @@ test('preserves existing configuration during stdio seed migration and respects 
   const { store } = setup();
   const dataFile = path.join(dirs[dirs.length - 1], 'state.json');
   store.updateHostScope('codex', 'full');
-  store.updateServer('github', { commandOrUrl: '/custom/github', args: ['custom-arg'], cwd: '/tmp' });
+  store.updateServer('github', { commandOrUrl: '/custom/github', args: ['custom-arg'], cwd: '/tmp', approvedByUser: true, allowCustomCommand: true });
   await new Promise(r => setTimeout(r, 250));
   const previous = JSON.parse(fs.readFileSync(dataFile, 'utf8'));
   delete previous.stdioMcpSeedVersion;

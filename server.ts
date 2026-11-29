@@ -1,4 +1,5 @@
 import { guardedFetch, validateOutboundUrl } from './src/server/outboundUrlGuard';
+import { stdioRequiresCommandTrust, stdioRequiresCustomCommandApproval } from './src/server/stdioCommandPolicy';
 import { mcpToken } from './src/server/mcpCredentials';
 import express from 'express';
 import crypto from 'node:crypto';
@@ -204,6 +205,8 @@ function parseImportMaterial(material: string) {
         args: Array.isArray(cfg.args) ? cfg.args : [],
         envVarNames: Object.keys(env),
         requiredSecretNames: requiredSecretNames(env, headers),
+        requiresCustomCommandApproval: protocol === 'stdio' && stdioRequiresCustomCommandApproval(String(command)),
+        requiresCommandTrust: protocol === 'stdio' && stdioRequiresCommandTrust(String(command), Array.isArray(cfg.args) ? cfg.args : []),
       },
     };
   }
@@ -348,7 +351,8 @@ app.post('/api/v1/import-assistant/:id/confirm', async (req, res) => {
   }
   let result: any;
   if (pending.kind === 'server') {
-    result = gatewayStore.addServer(pending.payload as any);
+    const payload = { ...pending.payload, trustedCommand: req.body?.trustedCommand === true, allowCustomCommand: req.body?.allowCustomCommand === true, approvedByUser: true };
+    result = gatewayStore.addServer(payload as any);
     if (result.server) await gatewayStore.refreshMcpTools(result.server.id);
   } else {
     result = gatewayStore.createSkill(pending.payload as any);
@@ -750,7 +754,7 @@ app.patch('/api/v1/middleware/:id', (req, res) => {
 });
 
 app.post('/api/v1/servers/import-json', async (req, res) => {
-  const { rawJson, defaultMode } = req.body || {};
+  const { rawJson, defaultMode, trustedCommand, allowCustomCommand } = req.body || {};
   if (typeof rawJson !== 'string' || !rawJson.trim()) {
     sendErr(res, 400, 'INVALID_JSON', '请粘贴标准 mcp.json 内容。');
     return;
@@ -762,7 +766,11 @@ app.post('/api/v1/servers/import-json', async (req, res) => {
       if (cfg && typeof cfg.url === 'string') await validateOutboundUrl(cfg.url, { allowPrivateNetwork: cfg.allowPrivateNetwork === true });
     }
   } catch (error) { sendErr(res, 400, 'MCP_JSON_IMPORT_FAILED', (error as Error).message); return; }
-  const result = gatewayStore.importMcpJson(rawJson, mode);
+  const approvals = {
+    trustedCommand: trustedCommand === true,
+    allowCustomCommand: allowCustomCommand === true,
+  };
+  const result = gatewayStore.importMcpJson(rawJson, mode, true, approvals);
   if (result.error) {
     sendErr(res, 400, 'MCP_JSON_IMPORT_FAILED', result.error);
     return;
@@ -774,7 +782,7 @@ app.post('/api/v1/servers/import-json', async (req, res) => {
 });
 
 app.post('/api/v1/servers', async (req, res) => {
-  const { name, protocol, commandOrUrl, cwd, args, env, headers, defaultMode, secretRef, connectOnStart, allowPrivateNetwork, initialToolName, initialToolDesc } =
+  const { name, protocol, commandOrUrl, cwd, args, env, headers, defaultMode, secretRef, connectOnStart, allowPrivateNetwork, initialToolName, initialToolDesc, trustedCommand, allowCustomCommand } =
     req.body || {};
   if (typeof name !== 'string' || !name.trim()) {
     sendErr(res, 400, 'INVALID_NAME', '请填写 MCP Server 命名空间名称。');
@@ -806,6 +814,9 @@ app.post('/api/v1/servers', async (req, res) => {
     connectOnStart: typeof connectOnStart === 'boolean' ? connectOnStart : undefined,
     initialToolName: typeof initialToolName === 'string' ? initialToolName : undefined,
     initialToolDesc: typeof initialToolDesc === 'string' ? initialToolDesc : undefined,
+    trustedCommand: trustedCommand === true,
+    allowCustomCommand: allowCustomCommand === true,
+    approvedByUser: true,
   });
   if (result.error) {
     sendErr(res, 400, 'SERVER_CREATE_FAILED', result.error);
@@ -818,7 +829,7 @@ app.post('/api/v1/servers', async (req, res) => {
 });
 
 app.patch('/api/v1/servers/:id', async (req, res) => {
-  const { protocol, commandOrUrl, cwd, args, env, headers, enabled, secretRef, allowPrivateNetwork } = req.body || {};
+  const { protocol, commandOrUrl, cwd, args, env, headers, enabled, secretRef, allowPrivateNetwork, trustedCommand, allowCustomCommand } = req.body || {};
   const current = gatewayStore.getSnapshot().servers.find(server => server.id === req.params.id);
   if (current && (protocol || current.protocol) !== 'stdio') {
     try { await validateOutboundUrl(commandOrUrl || current.commandOrUrl, { allowPrivateNetwork: typeof allowPrivateNetwork === 'boolean' ? allowPrivateNetwork : current.allowPrivateNetwork }); } catch (error) { sendErr(res, 400, 'INVALID_ENDPOINT', (error as Error).message); return; }
@@ -833,6 +844,9 @@ app.patch('/api/v1/servers/:id', async (req, res) => {
     headers: headers && typeof headers === 'object' && !Array.isArray(headers) ? headers : undefined,
     enabled: typeof enabled === 'boolean' ? enabled : undefined,
     secretRef: typeof secretRef === 'string' ? secretRef : undefined,
+    trustedCommand: typeof trustedCommand === 'boolean' ? trustedCommand : undefined,
+    allowCustomCommand: typeof allowCustomCommand === 'boolean' ? allowCustomCommand : undefined,
+    approvedByUser: true,
   });
   if (result.error) {
     const status = result.error.includes('未找到') ? 404 : 400;

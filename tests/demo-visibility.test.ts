@@ -49,6 +49,8 @@ test('keeps the registered real GitHub MCP server visible while hiding the demo 
     env: { GITHUB_PERSONAL_ACCESS_TOKEN: 'vault://GITHUB_MCP_PAT' },
     secretRef: 'vault://GITHUB_MCP_PAT',
     defaultMode: 'pinned',
+    approvedByUser: true,
+    allowCustomCommand: true,
   });
 
   expect(created.server?.id).toBe('github-mcp');
