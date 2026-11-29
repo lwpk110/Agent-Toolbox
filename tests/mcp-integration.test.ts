@@ -1611,3 +1611,61 @@ networkTest('malformed capabilities are omitted while other downstream tools sur
   expect(g.logs().includes('private-payload-must-not-be-logged')).toBe(false);
   expect(g.logs().includes(token)).toBe(false);
 });
+
+networkTest('resource URIs keep the first service without hiding other resources or tools after refresh', async () => {
+  const g = await gateway();
+  for (const name of ['alpha', 'beta']) {
+    const added = await fetch(`${g.url}/api/v1/servers`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name, protocol: 'stdio', commandOrUrl: 'node',
+        args: ['--import', 'tsx/esm', path.resolve('tests/fixtures/resource-uri-mcp.ts'), name],
+        defaultMode: 'pinned', connectOnStart: true }),
+    });
+    expect(added.ok).toBe(true);
+  }
+  const resourcesAt = async (route: string) => {
+    const response = await g.rpc({ jsonrpc: '2.0', id: 'resources', method: 'resources/list' }, 'Codex CLI', route);
+    expect(response.status).toBe(200);
+    return JSON.parse(response.text).result.resources as Array<{ name: string; uri: string }>;
+  };
+  for (let refresh = 0; refresh < 2; refresh++) {
+    for (const route of ['/api/mcp/messages', '/api/mcp/sse']) {
+      const resources = await resourcesAt(route);
+      expect(new Set(resources.map(r => r.uri)).size).toBe(resources.length);
+      expect(resources.filter(r => r.uri === 'fixture://shared/doc').map(r => r.name)).toEqual(['alpha__doc']);
+      for (const service of ['alpha', 'beta']) {
+        expect(resources.filter(r => r.uri === `fixture://${service}/only`).map(r => r.name)).toEqual([`${service}__only`]);
+        expect(resources.some(r => r.uri === `Fixture://${service}/only`)).toBe(true);
+        if (refresh) expect(resources.some(r => r.uri === `fixture://${service}/refreshed`)).toBe(true);
+      }
+      const tools = JSON.parse((await g.rpc({ jsonrpc: '2.0', id: 'tools', method: 'tools/list' }, 'Codex CLI', route)).text);
+      for (const service of ['alpha', 'beta']) {
+        expect(tools.result.tools.some((t: any) => t.name === `${service}__safe`)).toBe(true);
+        const called = JSON.parse((await g.rpc({ jsonrpc: '2.0', id: 'call', method: 'tools/call',
+          params: { name: `${service}__safe`, arguments: {} } }, 'Codex CLI', route)).text);
+        expect(JSON.parse(called.result.content[0].text).content[0].text).toBe(`${service}-safe-result`);
+      }
+    }
+    // Observe changed metadata at the public seam, rather than assuming the notification completed.
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const resources = await resourcesAt('/api/mcp/messages');
+      if (['alpha', 'beta'].every(s => resources.some(r => r.uri === `fixture://${s}/refreshed`))) break;
+      await delay(20);
+    }
+  }
+  expect(g.logs()).toContain('service "beta" resource omitted: uri conflict');
+  expect(g.logs()).toContain('service "alpha" resource omitted: uri conflict');
+  expect(g.logs().includes('resource-uri-private-description')).toBe(false);
+  expect(g.logs().includes(token)).toBe(false);
+
+  const disabled = await fetch(`${g.url}/api/v1/servers/alpha`, {
+    method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ enabled: false }),
+  });
+  expect(disabled.ok).toBe(true);
+  for (const route of ['/api/mcp/messages', '/api/mcp/sse']) {
+    const resources = await resourcesAt(route);
+    expect(resources.filter(r => r.uri === 'fixture://shared/doc').map(r => r.name)).toEqual(['beta__other']);
+    expect(new Set(resources.map(r => r.uri)).size).toBe(resources.length);
+    expect(resources.some(r => r.name.startsWith('alpha__'))).toBe(false);
+  }
+});
