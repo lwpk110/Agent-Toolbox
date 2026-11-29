@@ -4247,9 +4247,17 @@ export class GatewayStore {
   }
 
   public getResourcesListForMcp(): McpResource[] {
+    const seenUris = new Set<string>();
     return this.servers
       .filter((s) => s.enabled && s.state !== 'quarantined')
-      .flatMap((s) => validatedCapabilities(s.id, 'resource', s.resources ?? []));
+      .flatMap((s) => validatedCapabilities(s.id, 'resource', s.resources ?? []).filter(resource => {
+        if (seenUris.has(resource.uri)) {
+          console.warn(`[mcp] service ${JSON.stringify(s.id)} resource omitted: uri conflict`);
+          return false;
+        }
+        seenUris.add(resource.uri);
+        return true;
+      }));
   }
 
   public getPromptsListForMcp(): McpPrompt[] {
