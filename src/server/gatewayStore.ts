@@ -1,3 +1,4 @@
+import { validatedCapabilities } from './capabilityMetadata';
 import { checkOutboundUrl, guardedFetch } from './outboundUrlGuard';
 import { buildCodexTomlBlock } from './adapters/codex';
 import crypto from 'crypto';
@@ -3222,6 +3223,9 @@ export class GatewayStore {
           assertStdioServerAllowed(server);
           const tools = await this.downstream.list(server);
           this.acceptDownstreamTools(server, tools);
+          const resources = await this.downstream.listResources(server);
+          const prompts = await this.downstream.listPrompts(server);
+          this.acceptDiscoveredMetadata(server, resources, prompts);
         } else {
           const synced = await this.syncRealServer(server.id);
           if (!synced.ok) throw new Error(synced.error || 'Remote MCP sync failed');
@@ -3254,6 +3258,30 @@ export class GatewayStore {
       console.error(`[mcp] Namespace collision rejected for service ${server.id}`);
       this.emitEvent('server.namespace_conflict', { serverId: server.id });
       throw new RpcError(-32602, `Namespace collision rejected for service ${server.id}`);
+    }
+  }
+
+  private acceptDiscoveredMetadata(server: McpServer, resources?: McpResource[], prompts?: McpPrompt[]) {
+    const prefix = this.servicePrefix(server.id);
+    if (resources) {
+      const nextResources = resources.map(resource => ({ ...resource, name: `${prefix}${resource.name}` }));
+      const names = nextResources.map(entry => entry.name);
+      if (new Set(names).size !== names.length || names.some(name => /^toolbox__/i.test(name)
+        || this.servers.some(other => other !== server && other.enabled && other.resources.some(entry => entry.name === name)))) {
+        server.resources = [];
+        throw new RpcError(-32602, `Namespace collision in resources for service ${server.id}`);
+      }
+      server.resources = nextResources;
+    }
+    if (prompts) {
+      const nextPrompts = prompts.map(prompt => ({ ...prompt, name: `${prefix}${prompt.name}` }));
+      const names = nextPrompts.map(entry => entry.name);
+      if (new Set(names).size !== names.length || names.some(name => /^toolbox__/i.test(name)
+        || this.servers.some(other => other !== server && other.enabled && other.prompts.some(entry => entry.name === name)))) {
+        server.prompts = [];
+        throw new RpcError(-32602, `Namespace collision in prompts for service ${server.id}`);
+      }
+      server.prompts = nextPrompts;
     }
   }
 
@@ -4029,18 +4057,7 @@ export class GatewayStore {
       const quarantinedTool = detectedDrifts[0] || null;
 
       server.tools = nextTools;
-      const resources = discovered.resources.map(resource => ({ ...resource, name: `${prefix}${resource.name}` }));
-      const prompts = discovered.prompts.map(prompt => ({ ...prompt, name: `${prefix}${prompt.name}` }));
-      for (const [kind, entries] of [['resources', resources], ['prompts', prompts]] as const) {
-        const names = entries.map(entry => entry.name);
-        if (new Set(names).size !== names.length || names.some(name => /^toolbox__/i.test(name)
-          || this.servers.some(other => other !== server && other.enabled && other[kind].some(entry => entry.name === name)))) {
-          server[kind] = [];
-          throw new RpcError(-32602, `Namespace collision in ${kind} for service ${server.id}`);
-        }
-      }
-      server.resources = resources;
-      server.prompts = prompts;
+      this.acceptDiscoveredMetadata(server, discovered.resources, discovered.prompts);
 
       if (quarantinedTool && this.isMiddlewareEnabled('quarantine')) {
         server.state = 'quarantined';
@@ -4196,7 +4213,7 @@ export class GatewayStore {
 
     const pinnedTools = this.servers
       .filter((s) => s.enabled && s.state !== 'quarantined' && s.origin !== 'demo' && (s.origin !== 'fixture' || this.visibility.showFixtures))
-      .flatMap((s) => s.tools.filter((t) => t.mode === 'pinned'))
+      .flatMap((s) => validatedCapabilities(s.id, 'tool', s.tools).filter((t) => t.mode === 'pinned'))
       .filter((t) => {
         if (host.scope === 'min') {
           return Boolean(t.readOnly || t.annotations?.readOnlyHint);
@@ -4232,13 +4249,13 @@ export class GatewayStore {
   public getResourcesListForMcp(): McpResource[] {
     return this.servers
       .filter((s) => s.enabled && s.state !== 'quarantined')
-      .flatMap((s) => s.resources);
+      .flatMap((s) => validatedCapabilities(s.id, 'resource', s.resources ?? []));
   }
 
   public getPromptsListForMcp(): McpPrompt[] {
     return this.servers
       .filter((s) => s.enabled && s.state !== 'quarantined')
-      .flatMap((s) => s.prompts);
+      .flatMap((s) => validatedCapabilities(s.id, 'prompt', s.prompts ?? []));
   }
 
   public async callMcpTool(

@@ -138,6 +138,8 @@ export function createMcpHandler(store: GatewayStore) {
           break;
         case 'ping': result = {}; break;
         case 'tools/list': await store.refreshMcpTools(); result = { tools: store.getMcpTools(hostName) }; break;
+        case 'resources/list': result = { resources: store.getResourcesListForMcp() }; break;
+        case 'prompts/list': result = { prompts: store.getPromptsListForMcp() }; break;
         case 'tools/call': {
           if (typeof params.name !== 'string' || (params.arguments !== undefined && !isObject(params.arguments))) throw new RpcError(-32602, 'Invalid tools/call params');
           let name = canonicalizeMcpName(params.name);

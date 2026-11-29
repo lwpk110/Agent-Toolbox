@@ -1,3 +1,4 @@
+import { validatedCapabilities } from './capabilityMetadata';
 import { guardedFetch } from './outboundUrlGuard';
 import { spawn, type ChildProcessWithoutNullStreams } from 'child_process';
 import type {
@@ -401,9 +402,9 @@ export class DownstreamPool {
       const resourcesRes = await conn.request('resources/list', {}).catch(() => ({ jsonrpc: '2.0', result: {} }));
       const promptsRes = await conn.request('prompts/list', {}).catch(() => ({ jsonrpc: '2.0', result: {} }));
       return {
-        tools: mapDiscoveredTools(toolsRes.result),
-        resources: mapDiscoveredResources(resourcesRes.result),
-        prompts: mapDiscoveredPrompts(promptsRes.result),
+        tools: mapDiscoveredTools(toolsRes.result, server.id),
+        resources: mapDiscoveredResources(resourcesRes.result, server.id),
+        prompts: mapDiscoveredPrompts(promptsRes.result, server.id),
         latencyMs: Math.max(1, Date.now() - start),
         serverInfo,
       };
@@ -418,9 +419,9 @@ export class DownstreamPool {
     const resourcesRes = await session.request('resources/list', {}).catch(() => ({ jsonrpc: '2.0', result: {} }));
     const promptsRes = await session.request('prompts/list', {}).catch(() => ({ jsonrpc: '2.0', result: {} }));
     return {
-      tools: mapDiscoveredTools(toolsRes.result),
-      resources: mapDiscoveredResources(resourcesRes.result),
-      prompts: mapDiscoveredPrompts(promptsRes.result),
+      tools: mapDiscoveredTools(toolsRes.result, server.id),
+      resources: mapDiscoveredResources(resourcesRes.result, server.id),
+      prompts: mapDiscoveredPrompts(promptsRes.result, server.id),
       latencyMs: Math.max(1, Date.now() - start),
       serverInfo,
     };
@@ -508,10 +509,10 @@ export class DownstreamPool {
   }
 }
 
-function mapDiscoveredTools(result?: Record<string, unknown>): DownstreamDiscoveredTool[] {
+function mapDiscoveredTools(result: Record<string, unknown> | undefined, serviceId: string): DownstreamDiscoveredTool[] {
   const rawTools = Array.isArray(result?.tools) ? result.tools : [];
   const out: DownstreamDiscoveredTool[] = [];
-  for (const item of rawTools) {
+  for (const item of validatedCapabilities(serviceId, 'tool', rawTools)) {
     if (!item || typeof item !== 'object') continue;
     const obj = item as Record<string, unknown>;
     const name = typeof obj.name === 'string' ? obj.name.trim() : '';
@@ -532,31 +533,37 @@ function mapDiscoveredTools(result?: Record<string, unknown>): DownstreamDiscove
   return out;
 }
 
-function mapDiscoveredResources(result?: Record<string, unknown>): McpResource[] {
+export function mapDiscoveredResources(result: Record<string, unknown> | undefined, serviceId: string): McpResource[] {
   const raw = Array.isArray(result?.resources) ? result.resources : [];
-  return raw
-    .filter((r): r is Record<string, unknown> => Boolean(r && typeof r === 'object'))
-    .map((r) => ({
-      uri: String(r.uri || ''),
-      name: String(r.name || r.uri || 'resource'),
-      mimeType: String(r.mimeType || 'text/plain'),
-      description: String(r.description || ''),
-    }))
-    .filter((r) => Boolean(r.uri));
+  const out: McpResource[] = [];
+  for (const item of validatedCapabilities(serviceId, 'resource', raw)) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    if (typeof obj.uri !== 'string' || !obj.uri) continue;
+    out.push({
+      uri: obj.uri,
+      name: typeof obj.name === 'string' && obj.name.trim() ? obj.name : obj.uri,
+      mimeType: typeof obj.mimeType === 'string' ? obj.mimeType : 'text/plain',
+      description: typeof obj.description === 'string' ? obj.description : '',
+    });
+  }
+  return out;
 }
 
-function mapDiscoveredPrompts(result?: Record<string, unknown>): McpPrompt[] {
+export function mapDiscoveredPrompts(result: Record<string, unknown> | undefined, serviceId: string): McpPrompt[] {
   const raw = Array.isArray(result?.prompts) ? result.prompts : [];
-  return raw
-    .filter((p): p is Record<string, unknown> => Boolean(p && typeof p === 'object'))
-    .map((p) => ({
-      name: String(p.name || ''),
-      description: String(p.description || ''),
-      arguments: Array.isArray(p.arguments)
-        ? (p.arguments as McpPrompt['arguments'])
-        : undefined,
-    }))
-    .filter((p) => Boolean(p.name));
+  const out: McpPrompt[] = [];
+  for (const item of validatedCapabilities(serviceId, 'prompt', raw)) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    if (typeof obj.name !== 'string' || !obj.name.trim()) continue;
+    out.push({
+      name: obj.name,
+      description: typeof obj.description === 'string' ? obj.description : '',
+      arguments: Array.isArray(obj.arguments) ? (obj.arguments as McpPrompt['arguments']) : undefined,
+    });
+  }
+  return out;
 }
 
 export const downstreamPool = new DownstreamPool();
