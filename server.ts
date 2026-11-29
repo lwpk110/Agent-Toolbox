@@ -1,4 +1,4 @@
-import { validateOutboundUrl } from './src/server/outboundUrlGuard';
+import { guardedFetch, validateOutboundUrl } from './src/server/outboundUrlGuard';
 import { mcpToken } from './src/server/mcpCredentials';
 import express from 'express';
 import crypto from 'node:crypto';
@@ -97,6 +97,269 @@ function sendErr(res: express.Response, status: number, code: string, message: s
     error: { code, message },
   });
 }
+
+type PendingImport = {
+  kind: 'server' | 'skill';
+  payload: Record<string, unknown>;
+};
+
+const pendingImports = new Map<string, PendingImport>();
+
+function slugifyImportName(raw: string): string {
+  return raw.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '') || 'imported';
+}
+
+function extractImportText(raw: string): string {
+  const trimmed = raw.trim();
+  const fence = trimmed.match(/```(?:json|jsonc|mcp\.json)?\s*\n([\s\S]*?)```/i);
+  if (fence) {
+    const inner = fence[1].trim();
+    try {
+      JSON.parse(inner);
+      return inner;
+    } catch {
+      // Fall through and parse the whole document, including Skill markdown.
+    }
+  }
+  return trimmed;
+}
+
+function isServerConfig(value: unknown): value is Record<string, any> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const cfg = value as Record<string, unknown>;
+  return typeof cfg.command === 'string' || typeof cfg.url === 'string' || typeof cfg.endpoint === 'string';
+}
+
+function requiredSecretNames(env: Record<string, unknown>, headers: Record<string, unknown>): string[] {
+  const names: string[] = [];
+  for (const [key, value] of Object.entries(env)) {
+    if (typeof value === 'string' && !value.startsWith('vault://') && /(TOKEN|KEY|SECRET|PASSWORD|DSN)/i.test(key)) {
+      names.push(key.toUpperCase().replace(/[^A-Z0-9_]/g, '_'));
+    }
+  }
+  for (const [key, value] of Object.entries(headers)) {
+    if (typeof value === 'string' && !value.includes('vault://') && /authorization|token|api[-_]?key/i.test(key)) {
+      const name = key.toUpperCase().replace(/[^A-Z0-9]/g, '_').replace(/^_+|_+$/g, '_');
+      names.push(name.endsWith('_TOKEN') ? name : `${name}_TOKEN`);
+    }
+  }
+  return names;
+}
+
+function parseImportMaterial(material: string) {
+  const text = extractImportText(material);
+  let parsed: any;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    parsed = undefined;
+  }
+
+  let rawName: string | undefined;
+  let cfg: Record<string, any> | undefined;
+  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    if (isServerConfig(parsed)) {
+      rawName = typeof parsed.name === 'string' ? parsed.name : 'imported-server';
+      cfg = parsed;
+    } else {
+      for (const candidate of [parsed.mcpServers, parsed.servers, parsed]) {
+        if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) continue;
+        const entry = Object.entries(candidate).find(([, value]) => isServerConfig(value));
+        if (entry) {
+          rawName = entry[0];
+          cfg = entry[1] as Record<string, any>;
+          break;
+        }
+      }
+    }
+  }
+
+  if (rawName && cfg) {
+    const url = cfg.url || cfg.endpoint;
+    const command = cfg.command;
+    if (typeof (url || command) !== 'string' || !(url || command).trim()) {
+      throw new Error('物料缺少 MCP 启动命令或远程地址。');
+    }
+    const env = { ...(cfg.env || {}) };
+    const headers = { ...(cfg.headers || {}) };
+    const name = slugifyImportName(rawName);
+    const protocol = url ? (cfg.transport === 'sse' || cfg.type === 'sse' ? 'sse' : 'http') : 'stdio';
+    return {
+      kind: 'server' as const,
+      payload: {
+        name,
+        protocol,
+        commandOrUrl: url || command,
+        args: Array.isArray(cfg.args) ? cfg.args : [],
+        env,
+        headers,
+        allowPrivateNetwork: cfg.allowPrivateNetwork === true,
+        defaultMode: 'pinned' as const,
+        connectOnStart: Boolean(url),
+      },
+      preview: {
+        name,
+        protocol,
+        commandOrUrl: url || command,
+        args: Array.isArray(cfg.args) ? cfg.args : [],
+        envVarNames: Object.keys(env),
+        requiredSecretNames: requiredSecretNames(env, headers),
+      },
+    };
+  }
+
+  const files = Array.isArray(parsed?.files) ? parsed.files : undefined;
+  const bundledSkill = files?.find((file: any) => file.path === 'SKILL.md')?.content;
+  const skill = typeof parsed?.skillMarkdown === 'string'
+    ? parsed.skillMarkdown
+    : typeof bundledSkill === 'string'
+      ? bundledSkill
+      : text.trimStart().startsWith('---')
+        ? text.trimStart()
+        : undefined;
+  if (skill) {
+    const fm = parseSkillFrontmatter(skill);
+    const skillFiles = files || [{ path: 'SKILL.md', content: skill }];
+    const id = slugifyImportName(String(fm.name || 'imported-skill'));
+    return {
+      kind: 'skill' as const,
+      payload: {
+        id,
+        version: fm.version,
+        summary: fm.description,
+        skillMarkdown: skill,
+        files: skillFiles,
+        sourceType: 'package' as const,
+      },
+      preview: {
+        name: fm.name || id,
+        kind: 'skill',
+        files: skillFiles.map((file: any) => ({
+          path: file.path,
+          sizeBytes: Buffer.byteLength(String(file.content || '')),
+        })),
+      },
+    };
+  }
+
+  throw new Error('请提供有效的 mcp.json 物料，或包含 SKILL.md 的 Skill 包。');
+}
+
+function materialFromRegistryEntry(raw: unknown): string {
+  const entry = (raw as any)?.server || raw || {};
+  const remote = Array.isArray(entry.remotes) ? entry.remotes[0] : undefined;
+  const pkg = Array.isArray(entry.packages) ? entry.packages[0] : undefined;
+  const endpoint = remote?.url || entry.url;
+  const transport = remote?.type === 'sse' || entry.transport === 'sse' ? 'sse' : entry.transport;
+  const env = Object.fromEntries((pkg?.environmentVariables || []).map((item: any) => [item.name, item.value || '']));
+  const name = entry.name || entry.title || 'registry-server';
+  if (endpoint) {
+    return JSON.stringify({ mcpServers: { [name]: { url: endpoint, transport, env, allowPrivateNetwork: entry.allowPrivateNetwork === true } } });
+  }
+  const command = pkg?.runtimeHint || (pkg?.registryType === 'npm' ? 'npx' : 'npx');
+  let args: string[] = [];
+  if (Array.isArray(pkg?.args) && pkg.args.length) {
+    args = pkg.args;
+  } else if (pkg?.identifier) {
+    args = [
+      ...(command === 'npx' || pkg.registryType === 'npm' ? ['-y'] : []),
+      pkg.identifier,
+      ...((pkg.packageArguments || []).map((item: any) => (typeof item === 'string' ? item : item?.value)).filter(Boolean)),
+    ];
+  }
+  return JSON.stringify({ mcpServers: { [name]: { command, args, env } } });
+}
+
+async function readRemoteMaterial(repoUrl: string, allowPrivateNetwork: boolean): Promise<string> {
+  const suppliedUrl = repoUrl.trim();
+  const githubRepo = suppliedUrl.match(/^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)(?:\.git)?\/?$/i);
+  if (githubRepo) {
+    const apiBase = (process.env.TOOLBOX_GITHUB_API_URL || 'https://api.github.com').replace(/\/$/, '');
+    const allowGithubPrivate = allowPrivateNetwork || process.env.TOOLBOX_GITHUB_ALLOW_PRIVATE === 'true';
+    await validateOutboundUrl(apiBase, { allowPrivateNetwork: allowGithubPrivate });
+    for (const file of ['mcp.json', '.mcp.json', 'SKILL.md']) {
+      const fileUrl = `${apiBase}/repos/${githubRepo[1]}/${githubRepo[2]}/contents/${file}`;
+      const response = await guardedFetch(fileUrl, {
+        headers: { accept: 'application/vnd.github+json', 'user-agent': 'Agent-Toolbox' },
+      }, { allowPrivateNetwork: allowGithubPrivate });
+      if (!response.ok) continue;
+      const body = await response.json() as { content?: string; encoding?: string };
+      if (body.encoding === 'base64' && body.content) {
+        return Buffer.from(body.content.replace(/\n/g, ''), 'base64').toString('utf8');
+      }
+    }
+    throw new Error('仓库中没有可用的 mcp.json 或 SKILL.md。');
+  }
+
+  await validateOutboundUrl(suppliedUrl, { allowPrivateNetwork });
+  const response = await guardedFetch(suppliedUrl, {
+    headers: { 'user-agent': 'Agent-Toolbox' },
+  }, { allowPrivateNetwork });
+  if (!response.ok) throw new Error(`仓库物料请求失败（${response.status}）。`);
+  return response.text();
+}
+
+app.post('/api/v1/import-assistant/preview', async (req, res) => {
+  try {
+    const allowPrivateNetwork = req.body?.allowPrivateNetwork === true;
+    let material = typeof req.body?.material === 'string' ? req.body.material : '';
+    if (req.body?.registryEntry) {
+      material = materialFromRegistryEntry(req.body.registryEntry);
+    } else if (req.body?.repoUrl) {
+      material = await readRemoteMaterial(String(req.body.repoUrl), allowPrivateNetwork);
+    }
+    const parsed = parseImportMaterial(material);
+    if (parsed.kind === 'server' && parsed.payload.protocol !== 'stdio') {
+      await validateOutboundUrl(String(parsed.payload.commandOrUrl), {
+        allowPrivateNetwork: parsed.payload.allowPrivateNetwork === true,
+      });
+    }
+    const confirmationId = crypto.randomUUID();
+    pendingImports.set(confirmationId, { kind: parsed.kind, payload: parsed.payload });
+    sendOk(res, { confirmationId, preview: parsed.preview });
+  } catch (error) {
+    sendErr(res, 400, 'IMPORT_PREVIEW_FAILED', (error as Error).message);
+  }
+});
+
+app.get('/api/v1/registry/search', async (req, res) => {
+  try {
+    const base = process.env.TOOLBOX_MCP_REGISTRY_URL || 'https://registry.modelcontextprotocol.io';
+    const allowPrivateNetwork = process.env.TOOLBOX_MCP_REGISTRY_ALLOW_PRIVATE === 'true';
+    await validateOutboundUrl(base, { allowPrivateNetwork });
+    const url = new URL('/v0/servers', base.endsWith('/') ? base : `${base}/`);
+    url.searchParams.set('search', String(req.query.q || ''));
+    const response = await guardedFetch(url, {
+      headers: { accept: 'application/json', 'user-agent': 'Agent-Toolbox' },
+    }, { allowPrivateNetwork });
+    if (!response.ok) throw new Error(`Registry request failed (${response.status}).`);
+    const body = await response.json() as any;
+    sendOk(res, (body.servers || body.results || []).map((item: any) => item.server || item));
+  } catch {
+    sendErr(res, 502, 'REGISTRY_UNAVAILABLE', 'MCP Registry 不可用，或该地址被出站 URL 策略拒绝。');
+  }
+});
+
+app.post('/api/v1/import-assistant/:id/confirm', async (req, res) => {
+  const pending = pendingImports.get(req.params.id);
+  if (!pending) {
+    sendErr(res, 404, 'IMPORT_NOT_FOUND', '导入预览已过期或已经确认。');
+    return;
+  }
+  let result: any;
+  if (pending.kind === 'server') {
+    result = gatewayStore.addServer(pending.payload as any);
+    if (result.server) await gatewayStore.refreshMcpTools(result.server.id);
+  } else {
+    result = gatewayStore.createSkill(pending.payload as any);
+  }
+  if (result.error) {
+    sendErr(res, 400, 'IMPORT_CONFIRM_FAILED', result.error);
+    return;
+  }
+  pendingImports.delete(req.params.id);
+  sendOk(res, gatewayStore.getSnapshot(), pending.kind === 'server' ? { serverId: result.server?.id } : { skillId: result.skill?.id });
+});
 
 const IGNORED_SKILL_DIRS = new Set(['node_modules', '.git', 'dist', 'build', 'system_skills']);
 const MAX_WORKSPACE_FILE_BYTES = 200 * 1024;
