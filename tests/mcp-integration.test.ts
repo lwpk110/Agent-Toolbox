@@ -706,6 +706,26 @@ networkTest('import preview hides plaintext credentials and confirmation stores 
   expect(g.logs()).not.toContain(fakeSecret);
 });
 
+networkTest('import preview hides Authorization header secrets and confirmation stores only Vault references', async () => {
+  const g = await gateway();
+  const fakeSecret = 'fake-header-secret-9043';
+  const preview = await fetch(`${g.url}/api/v1/import-assistant/preview`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ material: JSON.stringify({ mcpServers: { header_probe: { command: 'node', headers: { Authorization: `Bearer ${fakeSecret}` } } } }) }),
+  });
+  const body = await preview.text();
+  expect(preview.ok).toBe(true);
+  expect(body).not.toContain(fakeSecret);
+  const id = JSON.parse(body).data.confirmationId;
+  const confirmed = await fetch(`${g.url}/api/v1/import-assistant/${id}/confirm`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+  expect(confirmed.ok).toBe(true);
+  const stateResponse = await fetch(`${g.url}/api/v1/state`);
+  const state = await stateResponse.text();
+  expect(state).not.toContain(fakeSecret);
+  expect(state).toContain('vault://AUTHORIZATION_TOKEN');
+  expect(g.logs()).not.toContain(fakeSecret);
+});
+
 networkTest('import preview confirms a Skill package without writing beforehand', async () => {
   const g = await gateway();
   const before = await (await fetch(`${g.url}/api/v1/state`)).json() as any;

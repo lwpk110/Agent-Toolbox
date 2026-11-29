@@ -1944,6 +1944,24 @@ export class GatewayStore {
     return { ref: `vault://${cleanKey}` };
   }
 
+  private vaultHeaderValue(headerName: string, raw: string, serviceId: string): { value: string; secretRef?: string } {
+    const val = raw.trim();
+    const vaultMatch = val.match(/vault:\/\/([A-Z0-9_]+)/);
+    if (vaultMatch) {
+      this.ensureVaultRef(vaultMatch[1], serviceId);
+      return { value: val, secretRef: `vault://${vaultMatch[1]}` };
+    }
+    if (!/authorization|token|api[-_]?key/i.test(headerName)) {
+      return { value: val };
+    }
+    const secret = val.replace(/^Bearer\s+/i, '');
+    if (!secret || secret.length < 8) return { value: val };
+    let name = headerName.toUpperCase().replace(/[^A-Z0-9]/g, '_').replace(/^_+|_+$/g, '_');
+    if (!name.endsWith('_TOKEN')) name = `${name}_TOKEN`;
+    this.setVaultSecret(name, secret, serviceId);
+    return { value: val.replace(secret, `vault://${name}`), secretRef: `vault://${name}` };
+  }
+
   public addServer(input: {
     name: string;
     protocol: TransportProtocol;
@@ -2022,12 +2040,9 @@ export class GatewayStore {
     if (input.headers && typeof input.headers === 'object') {
       for (const [k, v] of Object.entries(input.headers)) {
         if (!k || ['__proto__', 'constructor', 'prototype'].includes(k)) continue;
-        const val = String(v ?? '').trim();
-        const vaultMatch = val.match(/vault:\/\/([A-Z0-9_]+)/);
-        if (vaultMatch) {
-          this.ensureVaultRef(vaultMatch[1], id);
-        }
-        safeHeaders[k] = val;
+        const vaulted = this.vaultHeaderValue(k, String(v ?? ''), id);
+        safeHeaders[k] = vaulted.value;
+        if (vaulted.secretRef && !secretRefNormalized) secretRefNormalized = vaulted.secretRef;
       }
     }
 
