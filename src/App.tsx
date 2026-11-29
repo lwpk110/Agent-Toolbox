@@ -12,6 +12,7 @@ import { api } from './lib/api';
 import { ProtoIcon, type ProtoIconName } from './components/ProtoIcon';
 import { OverviewView } from './components/OverviewView';
 import { GatewayView } from './components/GatewayView';
+import { ImportAssistant } from './components/ImportAssistant';
 import { SkillsView } from './components/SkillsView';
 import { KnowledgeView } from './components/KnowledgeView';
 import { SyncVaultView } from './components/SyncVaultView';
@@ -668,6 +669,8 @@ export default function App() {
               onCopy={handleCopy}
             />
           ) : view === 'gateway' ? (
+            <>
+            <ImportAssistant onState={setState} />
             <GatewayView
               state={state}
               onUpdateTool={handleUpdateTool}
@@ -681,6 +684,7 @@ export default function App() {
               onPingServer={handlePingServer}
               onResolveHitl={handleResolveHitl}
             />
+            </>
           ) : view === 'skills' ? (
             <SkillsView
               state={state}

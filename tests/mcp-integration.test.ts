@@ -665,6 +665,222 @@ networkTest('console rejects metadata, userinfo, public HTTP and unallowed priva
   }
 });
 
+networkTest('import preview does not register material until explicit confirmation', async () => {
+  const g = await gateway();
+  const before = await (await fetch(`${g.url}/api/v1/state`)).json() as any;
+  const preview = await fetch(`${g.url}/api/v1/import-assistant/preview`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ material: JSON.stringify({ mcpServers: { preview_probe: { command: 'node', args: ['probe.js'] } } }) }),
+  });
+  expect(preview.ok).toBe(true);
+  const previewBody = await preview.json() as any;
+  expect(previewBody.data.preview.name).toBe('preview-probe');
+  expect(previewBody.data.confirmationId).toBeDefined();
+  const afterPreview = await (await fetch(`${g.url}/api/v1/state`)).json() as any;
+  expect(afterPreview.data.servers.length).toBe(before.data.servers.length);
+  const confirmed = await fetch(`${g.url}/api/v1/import-assistant/${previewBody.data.confirmationId}/confirm`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({}),
+  });
+  expect(confirmed.ok).toBe(true);
+  const afterConfirm = await (await fetch(`${g.url}/api/v1/state`)).json() as any;
+  expect(afterConfirm.data.servers.some((server: any) => server.id === 'preview-probe')).toBe(true);
+});
+
+networkTest('import preview hides plaintext credentials and confirmation stores only Vault references', async () => {
+  const g = await gateway();
+  const fakeSecret = 'fake-import-secret-4821';
+  const preview = await fetch(`${g.url}/api/v1/import-assistant/preview`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ material: JSON.stringify({ mcpServers: { secret_probe: { command: 'node', env: { DEMO_API_TOKEN: fakeSecret } } } }) }),
+  });
+  const body = await preview.text();
+  expect(preview.ok).toBe(true);
+  expect(body).not.toContain(fakeSecret);
+  const id = JSON.parse(body).data.confirmationId;
+  const confirmed = await fetch(`${g.url}/api/v1/import-assistant/${id}/confirm`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+  expect(confirmed.ok).toBe(true);
+  const stateResponse = await fetch(`${g.url}/api/v1/state`);
+  const state = await stateResponse.text();
+  expect(state).not.toContain(fakeSecret);
+  expect(state).toContain('vault://DEMO_API_TOKEN');
+  expect(g.logs()).not.toContain(fakeSecret);
+});
+
+networkTest('import preview hides Authorization header secrets and confirmation stores only Vault references', async () => {
+  const g = await gateway();
+  const fakeSecret = 'fake-header-secret-9043';
+  const preview = await fetch(`${g.url}/api/v1/import-assistant/preview`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ material: JSON.stringify({ mcpServers: { header_probe: { command: 'node', headers: { Authorization: `Bearer ${fakeSecret}` } } } }) }),
+  });
+  const body = await preview.text();
+  expect(preview.ok).toBe(true);
+  expect(body).not.toContain(fakeSecret);
+  const id = JSON.parse(body).data.confirmationId;
+  const confirmed = await fetch(`${g.url}/api/v1/import-assistant/${id}/confirm`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+  expect(confirmed.ok).toBe(true);
+  const stateResponse = await fetch(`${g.url}/api/v1/state`);
+  const state = await stateResponse.text();
+  expect(state).not.toContain(fakeSecret);
+  expect(state).toContain('vault://AUTHORIZATION_TOKEN');
+  expect(g.logs()).not.toContain(fakeSecret);
+});
+
+networkTest('import preview confirms a Skill package without writing beforehand', async () => {
+  const g = await gateway();
+  const before = await (await fetch(`${g.url}/api/v1/state`)).json() as any;
+  const skillMarkdown = '---\nname: import-skill-probe\ndescription: A probe skill package.\n---\n\n# Probe\n\nDo a thing.\n';
+  const preview = await fetch(`${g.url}/api/v1/import-assistant/preview`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ material: JSON.stringify({ files: [{ path: 'SKILL.md', content: skillMarkdown }] }) }),
+  });
+  expect(preview.ok).toBe(true);
+  const previewBody = await preview.json() as any;
+  expect(previewBody.data.preview.kind).toBe('skill');
+  expect(previewBody.data.preview.name).toBe('import-skill-probe');
+  const afterPreview = await (await fetch(`${g.url}/api/v1/state`)).json() as any;
+  expect(afterPreview.data.skills.length).toBe(before.data.skills.length);
+  const confirmed = await fetch(`${g.url}/api/v1/import-assistant/${previewBody.data.confirmationId}/confirm`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+  });
+  expect(confirmed.ok).toBe(true);
+  const afterConfirm = await (await fetch(`${g.url}/api/v1/state`)).json() as any;
+  expect(afterConfirm.data.skills.some((skill: any) => skill.id === 'import-skill-probe')).toBe(true);
+});
+
+networkTest('confirmed import of a real HTTP downstream can be listed and called', async () => {
+  const http = await import('node:http');
+  const fixture = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.from(chunk));
+    const body = JSON.parse(Buffer.concat(chunks).toString() || '{}');
+    if (!body.id) { res.writeHead(202); res.end(); return; }
+    const result = body.method === 'initialize' ? { protocolVersion: '2025-03-26', capabilities: {}, serverInfo: { name: 'import-http', version: '1' } }
+      : body.method === 'tools/list' ? { tools: [{ name: 'echo', description: 'imported echo', inputSchema: { type: 'object' }, annotations: { readOnlyHint: true } }] }
+      : body.method === 'tools/call' ? { content: [{ type: 'text', text: 'imported-real-result' }] }
+      : {};
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result }));
+  });
+  await new Promise<void>(resolve => fixture.listen(0, '127.0.0.1', resolve));
+  try {
+    const base = `http://127.0.0.1:${(fixture.address() as net.AddressInfo).port}/mcp`;
+    const g = await gateway();
+    const preview = await fetch(`${g.url}/api/v1/import-assistant/preview`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ material: JSON.stringify({ mcpServers: { import_http: { url: base, transport: 'http', allowPrivateNetwork: true } } }) }),
+    });
+    expect(preview.ok).toBe(true);
+    const id = (await preview.json() as any).data.confirmationId;
+    const afterPreview = await (await fetch(`${g.url}/api/v1/state`)).json() as any;
+    expect(afterPreview.data.servers.some((server: any) => server.id === 'import-http')).toBe(false);
+    const confirmed = await fetch(`${g.url}/api/v1/import-assistant/${id}/confirm`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+    expect(confirmed.ok).toBe(true);
+    const listed = JSON.parse((await g.rpc({ jsonrpc: '2.0', id: 'list-imported', method: 'tools/list' })).text);
+    expect(listed.result.tools.some((tool: any) => tool.name === 'import_http__echo')).toBe(true);
+    const called = JSON.parse((await g.rpc({ jsonrpc: '2.0', id: 'call-imported', method: 'tools/call', params: { name: 'import_http__echo', arguments: {} } })).text);
+    expect(JSON.stringify(called)).toContain('imported-real-result');
+  } finally {
+    await new Promise<void>(resolve => fixture.close(() => resolve()));
+  }
+});
+
+networkTest('import preview fetches repo material and refuses addresses rejected by the outbound guard', async () => {
+  const http = await import('node:http');
+  let hits = 0;
+  const repo = http.createServer((_req, res) => {
+    hits += 1;
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({ mcpServers: { repo_probe: { command: 'node', args: ['repo.js'] } } }));
+  });
+  await new Promise<void>(resolve => repo.listen(0, '127.0.0.1', resolve));
+  try {
+    const repoUrl = `http://127.0.0.1:${(repo.address() as net.AddressInfo).port}/mcp.json`;
+    const g = await gateway();
+    const denied = await fetch(`${g.url}/api/v1/import-assistant/preview`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ repoUrl: 'http://169.254.169.254/mcp.json' }),
+    });
+    expect(denied.ok).toBe(false);
+    const unallowed = await fetch(`${g.url}/api/v1/import-assistant/preview`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ repoUrl }),
+    });
+    expect(unallowed.ok).toBe(false);
+    expect(hits).toBe(0);
+    const preview = await fetch(`${g.url}/api/v1/import-assistant/preview`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ repoUrl, allowPrivateNetwork: true }),
+    });
+    expect(preview.ok).toBe(true);
+    const previewBody = await preview.json() as any;
+    expect(previewBody.data.preview.name).toBe('repo-probe');
+    const afterPreview = await (await fetch(`${g.url}/api/v1/state`)).json() as any;
+    expect(afterPreview.data.servers.some((server: any) => server.id === 'repo-probe')).toBe(false);
+    const confirmed = await fetch(`${g.url}/api/v1/import-assistant/${previewBody.data.confirmationId}/confirm`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+    });
+    expect(confirmed.ok).toBe(true);
+    const state = await (await fetch(`${g.url}/api/v1/state`)).json() as any;
+    expect(state.data.servers.some((server: any) => server.id === 'repo-probe')).toBe(true);
+  } finally {
+    await new Promise<void>(resolve => repo.close(() => resolve()));
+  }
+});
+
+networkTest('searching an injected Registry entry reuses preview and confirm registration', async () => {
+  const http = await import('node:http');
+  let hits = 0;
+  const registry = http.createServer((_req, res) => {
+    hits += 1;
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({ servers: [{ server: { name: 'registry_probe', packages: [{ runtimeHint: 'node', args: ['server.js'], environmentVariables: [] }] } }] }));
+  });
+  await new Promise<void>(resolve => registry.listen(0, '127.0.0.1', resolve));
+  try {
+    const base = `http://127.0.0.1:${(registry.address() as net.AddressInfo).port}`;
+    const blocked = await gateway({ TOOLBOX_MCP_REGISTRY_URL: base });
+    const rejectedSearch = await fetch(`${blocked.url}/api/v1/registry/search?q=probe`);
+    expect(rejectedSearch.ok).toBe(false);
+    expect(hits).toBe(0);
+    const meta = await gateway({ TOOLBOX_MCP_REGISTRY_URL: 'http://169.254.169.254', TOOLBOX_MCP_REGISTRY_ALLOW_PRIVATE: 'true' });
+    const metaSearch = await fetch(`${meta.url}/api/v1/registry/search?q=probe`);
+    expect(metaSearch.ok).toBe(false);
+    const material = await fetch(`${meta.url}/api/v1/import-assistant/preview`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ material: JSON.stringify({ mcpServers: { registry_fallback: { command: 'node' } } }) }),
+    });
+    expect(material.ok).toBe(true);
+    const g = await gateway({ TOOLBOX_MCP_REGISTRY_URL: base, TOOLBOX_MCP_REGISTRY_ALLOW_PRIVATE: 'true' });
+    const search = await fetch(`${g.url}/api/v1/registry/search?q=probe`);
+    expect(search.ok).toBe(true);
+    const entry = (await search.json() as any).data[0];
+    const preview = await fetch(`${g.url}/api/v1/import-assistant/preview`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ registryEntry: entry }) });
+    expect(preview.ok).toBe(true);
+    const id = (await preview.json() as any).data.confirmationId;
+    const confirmed = await fetch(`${g.url}/api/v1/import-assistant/${id}/confirm`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+    expect(confirmed.ok).toBe(true);
+    const state = await (await fetch(`${g.url}/api/v1/state`)).json() as any;
+    expect(state.data.servers.some((server: any) => server.id === 'registry-probe')).toBe(true);
+  } finally { await new Promise<void>(resolve => registry.close(() => resolve())); }
+});
+
+networkTest('gateway still starts and accepts material import when the official Registry is unavailable', async () => {
+  const g = await gateway({ TOOLBOX_MCP_REGISTRY_URL: 'https://169.254.169.254' });
+  const search = await fetch(`${g.url}/api/v1/registry/search?q=probe`);
+  expect(search.ok).toBe(false);
+  const preview = await fetch(`${g.url}/api/v1/import-assistant/preview`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ material: JSON.stringify({ mcpServers: { offline_registry: { command: 'node' } } }) }),
+  });
+  expect(preview.ok).toBe(true);
+  const id = (await preview.json() as any).data.confirmationId;
+  const confirmed = await fetch(`${g.url}/api/v1/import-assistant/${id}/confirm`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+  expect(confirmed.ok).toBe(true);
+  const state = await (await fetch(`${g.url}/api/v1/state`)).json() as any;
+  expect(state.data.servers.some((server: any) => server.id === 'offline-registry')).toBe(true);
+});
+
 networkTest('console update and import reject unsafe remote addresses without changing the saved endpoint', async () => {
   const g = await gateway();
   const added = await fetch(`${g.url}/api/v1/servers`, {

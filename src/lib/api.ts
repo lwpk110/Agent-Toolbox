@@ -33,6 +33,18 @@ async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  previewImport: (payload: { material?: string; repoUrl?: string; registryEntry?: unknown; allowPrivateNetwork?: boolean }) =>
+    requestJson<{ ok: true; data: { confirmationId: string; preview: any } }>('/api/v1/import-assistant/preview', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }).then((r) => r.data),
+  confirmImport: (confirmationId: string) =>
+    requestJson<{ ok: true; data: GatewayStateSnapshot }>(
+      `/api/v1/import-assistant/${encodeURIComponent(confirmationId)}/confirm`,
+      { method: 'POST', body: '{}' },
+    ).then((r) => r.data),
+  searchRegistry: (query: string) =>
+    requestJson<{ ok: true; data: any[] }>(`/api/v1/registry/search?q=${encodeURIComponent(query)}`).then((r) => r.data),
   getState: () => requestJson<{ ok: true; data: GatewayStateSnapshot }>('/api/v1/state').then((r) => r.data),
 
   updateVisibility: (patch: Partial<VisibilitySettings>) =>
