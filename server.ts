@@ -105,6 +105,8 @@ type PendingImport = {
   payload: Record<string, unknown>;
   registryPackage?: {
     registryType: string;
+    serverName?: string;
+    ownershipField?: string;
     identifier?: string;
     version?: string;
     fileSha256?: string;
@@ -261,10 +263,59 @@ function registryPackageFromEntry(raw: unknown): PendingImport['registryPackage'
   if (!pkg) return undefined;
   return {
     registryType: String(pkg.registryType || ''),
+    serverName: typeof entry.name === 'string' ? entry.name : undefined,
+    ownershipField: pkg.registryType === 'npm' ? 'mcpName' : pkg.registryType === 'pypi' ? 'mcp-name' : undefined,
     identifier: typeof pkg.identifier === 'string' ? pkg.identifier : undefined,
     version: typeof pkg.version === 'string' ? pkg.version : typeof entry.version === 'string' ? entry.version : undefined,
     fileSha256: typeof pkg.fileSha256 === 'string' ? pkg.fileSha256 : undefined,
   };
+}
+
+function isMcpServerNameChar(char: string) {
+  return /[A-Za-z0-9._/-]/.test(char);
+}
+
+/** Official Registry containsMCPNameToken / isMCPNameBoundary: "mcp-name: " + name, then end of content, a non-name char, or "-->" / "--!>". */
+function descriptionHasMcpNameToken(description: string, serverName: string) {
+  const token = `mcp-name: ${serverName}`;
+  let searchFrom = 0;
+  while (searchFrom <= description.length) {
+    const idx = description.indexOf(token, searchFrom);
+    if (idx < 0) return false;
+    const rest = description.slice(idx + token.length);
+    if (rest === '' || !isMcpServerNameChar(rest[0]!) || rest.startsWith('-->') || rest.startsWith('--!>')) return true;
+    searchFrom = idx + 1;
+  }
+  return false;
+}
+
+async function verifyRegistryOwnership(pkg: NonNullable<PendingImport['registryPackage']>) {
+  if (!pkg.serverName) throw new Error('Registry package ownership requires a server name.');
+  // Always the official public registry base (injectable in tests). Never the entry's registryBaseUrl.
+  const npm = pkg.registryType === 'npm';
+  const base = npm
+    ? process.env.TOOLBOX_NPM_METADATA_URL || 'https://registry.npmjs.org'
+    : process.env.TOOLBOX_PYPI_METADATA_URL || 'https://pypi.org';
+  const suffix = npm
+    ? `${encodeURIComponent(pkg.identifier!)}/${encodeURIComponent(pkg.version!)}`
+    : `pypi/${encodeURIComponent(pkg.identifier!)}/${encodeURIComponent(pkg.version!)}/json`;
+  const url = `${base.replace(/\/$/, '')}/${suffix}`;
+  const policy = { allowPrivateNetwork: process.env.TOOLBOX_MCP_REGISTRY_ALLOW_PRIVATE === 'true' };
+  await validateOutboundUrl(url, policy);
+  const response = await guardedFetch(url, { headers: { accept: 'application/json' } }, policy);
+  if (!response.ok) throw new Error('Cannot retrieve pinned package ownership metadata.');
+  const metadata = await response.json() as any;
+  if (npm) {
+    // npm's version endpoint returns that version's package.json, not a search listing or abbreviated packument.
+    if (typeof metadata?.mcpName !== 'string' || metadata.mcpName !== pkg.serverName) {
+      throw new Error('Package mcpName does not match the Registry server name.');
+    }
+  } else {
+    const description = metadata?.info?.description;
+    if (typeof description !== 'string' || !descriptionHasMcpNameToken(description, pkg.serverName)) {
+      throw new Error('Package mcp-name does not match the Registry server name.');
+    }
+  }
 }
 
 function materialFromRegistryEntry(raw: unknown): string {
@@ -538,6 +589,7 @@ app.post('/api/v1/import-assistant/:id/confirm', async (req, res) => {
           if (pending.payload.commandOrUrl !== expectedCommand || !validPlan) {
             throw new Error('Registry package install plan is invalid.');
           }
+          await verifyRegistryOwnership(pkg);
           result = gatewayStore.addServer({ ...pending.payload, ...approvals, approvedByUser: true } as any);
           if (result.server) await gatewayStore.refreshMcpTools(result.server.id);
         } else if (pkg.registryType === 'oci') {
