@@ -19,6 +19,7 @@
 | [ADR-009](./009-lexical-search-first.md) | 知识库先走现有检索，暂缓向量引擎 | Accepted |
 | [ADR-010](./010-unify-mcp-lock.md) | 所有 MCP 入口统一走指纹锁 | Accepted |
 | [ADR-011](./011-sync-dedicated-branch.md) | 同步推送专用分支，不覆盖基线锁 | Accepted |
+| [ADR-012](./012-console-session-auth.md) | 控制台与 /api/v1 同源会话鉴权 | Accepted |
 
 ## 决策依赖关系图
 
@@ -52,6 +53,10 @@ flowchart TB
     ADR4 -->|"所有入口一律执行"| ADR10
     ADR6 -->|"推送目标与基线锁"| ADR11
     ADR8 -->|"演示不得冒充真链路"| ADR3
+    ADR12["ADR-012<br/>控制台同源会话鉴权"]
+
+    ADR7 -->|"本机共享令牌覆盖管理入口"| ADR12
+    ADR8 -->|"真实听端口验收"| ADR12
 ```
 
 ## 新增决策
