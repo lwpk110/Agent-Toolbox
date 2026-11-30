@@ -114,6 +114,11 @@ async function forward(line: string) {
 void subscribe();
 const input = createInterface({ input: createReadStream('', { fd: 0, autoClose: false }), crlfDelay: Infinity });
 input.on('line', line => {
+  try {
+    const message = JSON.parse(line);
+    // Cancellation must reach the gateway while the queued call is still waiting.
+    if (message?.method === 'notifications/cancelled') { void forward(line); return; }
+  } catch { /* Preserve normal parse-error handling. */ }
   chain = chain.then(() => forward(line)).catch(error => { console.error(`[stdio] ${String(error)}`); });
 });
 input.on('close', () => {

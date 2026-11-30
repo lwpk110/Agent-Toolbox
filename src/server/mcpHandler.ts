@@ -1,3 +1,4 @@
+import { mcpCancellation, isCancellableMethod, onMcpCancellation } from './mcpCancellation';
 import { isProgressToken, type McpCallContext, type ProgressFactory } from './mcpProgress';
 import { executeMeta } from './mcpMetaExecutor';
 import { gatewayStore, type GatewayStore } from './gatewayStore';
@@ -59,11 +60,13 @@ async function executeSkillTool(store: GatewayStore, name: string, args: Record<
     const outputFile = path.join(requireTmpDir(), `toolbox-skill-${crypto.randomUUID()}.out`);
     const outputFd = fs.openSync(outputFile, 'wx', 0o600);
     const child = spawn(executable, scriptArgs, { cwd: packageRoot, stdio: ['ignore', outputFd, 'pipe'], shell: false });
+    const unbind = onMcpCancellation('tools/call', () => child.kill('SIGKILL'));
     let stderr = '';
     const timer = setTimeout(() => child.kill('SIGKILL'), 10_000);
     child.stderr?.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
-    child.on('error', error => { clearTimeout(timer); fs.closeSync(outputFd); fs.rmSync(outputFile, { force: true }); reject(new RpcError(-32602, `Could not start skill script: ${error.message}`)); });
+    child.on('error', error => { unbind(); clearTimeout(timer); fs.closeSync(outputFd); fs.rmSync(outputFile, { force: true }); reject(new RpcError(-32602, `Could not start skill script: ${error.message}`)); });
     child.on('close', code => {
+      unbind();
       clearTimeout(timer);
       fs.closeSync(outputFd);
       const stdout = fs.readFileSync(outputFile, 'utf8');
@@ -106,6 +109,7 @@ function validateArguments(value: unknown, schema: any, path = 'arguments'): voi
 }
 
 export function createMcpHandler(store: GatewayStore) {
+  const inFlight = new Map<string, Map<string | number, AbortController>>();
   const occupied = new Map<string, Set<string | number>>();
   return async function handle(msg: unknown, context: McpCallContext = {}): Promise<any> {
     if (Array.isArray(msg)) {
@@ -117,11 +121,34 @@ export function createMcpHandler(store: GatewayStore) {
       }
       return results.length ? results : null;
     }
+    if (isObject(msg) && msg.method === 'notifications/cancelled') {
+      const params = msg.params;
+      if (msg.jsonrpc === '2.0' && !('id' in msg) && isObject(params)
+        && (typeof params.requestId === 'string' || (typeof params.requestId === 'number' && Number.isInteger(params.requestId)))
+        && (!('reason' in params) || typeof params.reason === 'string') && context.sessionId) {
+        inFlight.get(context.sessionId)?.get(params.requestId)?.abort(
+          typeof params.reason === 'string' ? store.redactSensitiveText(params.reason) : undefined);
+      }
+      return null;
+    }
     if (!isObject(msg) || msg.jsonrpc !== '2.0' || typeof msg.method !== 'string' ||
         ('id' in msg && msg.id !== null && typeof msg.id !== 'string' && typeof msg.id !== 'number')) {
       return rpcError(null, -32600, 'Invalid Request');
     }
     if (!('id' in msg)) return null;
+    const controller = new AbortController();
+    const key = context.sessionId || crypto.randomUUID();
+    const calls = inFlight.get(key) || new Map<string | number, AbortController>();
+    const tracked = isCancellableMethod(msg.method) && (typeof msg.id === 'string' || Number.isInteger(msg.id));
+    if (tracked) { calls.set(msg.id, controller); inFlight.set(key, calls); }
+    try {
+      return await mcpCancellation.run(controller.signal, () => execute(msg, context, controller.signal));
+    } finally {
+      if (calls.get(msg.id) === controller) calls.delete(msg.id);
+      if (!calls.size) inFlight.delete(key);
+    }
+  };
+  async function execute(msg: Record<string, any>, context: McpCallContext, signal: AbortSignal): Promise<any> {
     const started = Date.now();
     const hostName = context.hostName || msg.params?.clientInfo?.name || 'Unknown Host';
     let response: any;
@@ -138,6 +165,7 @@ export function createMcpHandler(store: GatewayStore) {
         tokens.add(hostToken);
         occupied.set(key, tokens);
         release = () => {
+          if (!active) return;
           active = false;
           tokens.delete(hostToken);
           if (!tokens.size) occupied.delete(key);
@@ -148,7 +176,7 @@ export function createMcpHandler(store: GatewayStore) {
           const send = context.startProgress?.();
           let last = -Infinity;
           return { token: mintedToken, onNotification: notification => {
-            if (!active || notification?.jsonrpc !== '2.0' || 'id' in notification
+            if (signal.aborted || !active || notification?.jsonrpc !== '2.0' || 'id' in notification
               || notification.method !== 'notifications/progress') return;
             const params = notification.params;
             if (!params || params.progressToken !== mintedToken || typeof params.progress !== 'number'
@@ -221,12 +249,14 @@ export function createMcpHandler(store: GatewayStore) {
           }
           const matchingSkill = store.getSnapshot().skills.find(skill => skill.origin !== 'demo' && skill.mounted && skill.mountedBy === hostName && skill.attachedTools.some(tool => tool.name === name));
           if (!isReservedToolboxName(name) && !matchingSkill) await store.validateMcpTool(name);
+          signal.throwIfAborted();
           const definition = store.getMcpTool(name, hostName);
           const schema = definition.inputSchema as any;
           validateArguments(args, schema);
           if (!isReservedToolboxName(name) && store.requiresHitlApproval(definition)) {
             const approval = store.createHitlHold({ toolName: name, args, host: hostName, sessionId: context.sessionId });
             const decision = await store.awaitHitlDecision(approval);
+            signal.throwIfAborted();
             if (decision !== 'approve') {
               throw new RpcError(-32002, decision === 'timeout'
                 ? 'HITL approval timed out before execution'
@@ -234,6 +264,7 @@ export function createMcpHandler(store: GatewayStore) {
             }
           }
           const skillTool = Boolean(matchingSkill);
+          signal.throwIfAborted();
           const actual: any = isReservedToolboxName(name) ? executeMeta(store, name, args, hostName) : skillTool
             ? await executeSkillTool(store, name, args, hostName)
             : await store.callDownstream(name, args, progress);
@@ -246,6 +277,7 @@ export function createMcpHandler(store: GatewayStore) {
     } catch (error) {
       response = rpcError(msg.id, error instanceof RpcError ? error.code : -32603, error instanceof Error ? error.message : String(error), error instanceof RpcError ? error.data : undefined);
     }
+    if (signal.aborted) { release?.(); return null; }
     if (msg.method === 'tools/call') {
       // A downstream can echo its token in a result. Keep that ephemeral value out of audit/state.
       const auditResponse = mintedToken ? JSON.parse(JSON.stringify(response).split(mintedToken).join('[REDACTED_BY_TOOLBOX]')) : response;
@@ -253,6 +285,6 @@ export function createMcpHandler(store: GatewayStore) {
     }
     if (!context.onResponseWritten) release?.();
     return response;
-  };
+  }
 }
 export const handleMcpMessage = createMcpHandler(gatewayStore);
