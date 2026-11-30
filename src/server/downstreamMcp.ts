@@ -23,6 +23,7 @@ class StdioSession {
   private resourceList = false;
   private resourceTemplateList = false;
   private promptList = false;
+  private completionSupport = false;
   readonly ready: Promise<void>;
 
   constructor(server: McpServer, onDisconnect: () => void, onToolsChanged: () => void) {
@@ -65,6 +66,7 @@ class StdioSession {
       this.resourceList = Boolean(result.capabilities.resources);
       this.resourceTemplateList = Boolean(result.capabilities.resources);
       this.promptList = Boolean(result.capabilities.prompts);
+      this.completionSupport = Boolean(result.capabilities.completions);
       this.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
     }).catch(error => { fail(`handshake failed: ${String(error)}`); throw this.failed; });
   }
@@ -86,6 +88,7 @@ class StdioSession {
   listsResources() { return this.resourceList; }
   listsResourceTemplates() { return this.resourceTemplateList; }
   listsPrompts() { return this.promptList; }
+  supportsCompletions() { return this.completionSupport; }
 
   // Optional lists must not disconnect the session on timeout or a malformed reply.
   requestOptional(method: string, params: unknown): Promise<any> {
@@ -184,6 +187,12 @@ export class DownstreamMcp {
 
   async getPrompt(server: McpServer, name: string, args?: Record<string, unknown>) {
     return (await this.session(server)).request('prompts/get', { name, ...(args === undefined ? {} : { arguments: args }) });
+  }
+
+  async complete(server: McpServer, params: Record<string, unknown>) {
+    const session = await this.session(server);
+    if (!session.supportsCompletions()) throw new RpcError(-32602, 'Completion is not available');
+    return session.request('completion/complete', params);
   }
 
   reconcile(servers: McpServer[]) {

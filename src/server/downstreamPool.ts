@@ -54,6 +54,7 @@ class StdioMcpConnection {
   private initialized = false;
   private initPromise: Promise<void> | null = null;
   private stderrTail: string[] = [];
+  private completionSupport = false;
 
   constructor(
     private readonly serverId: string,
@@ -205,6 +206,7 @@ class StdioMcpConnection {
       if (res.result?.serverInfo && typeof res.result.serverInfo === 'object') {
         capturedServerInfo = res.result.serverInfo as { name?: string; version?: string };
       }
+      this.completionSupport = Boolean(res.result?.capabilities && (res.result.capabilities as Record<string, unknown>).completions);
       this.notify('notifications/initialized', {});
       this.initialized = true;
     })();
@@ -216,6 +218,8 @@ class StdioMcpConnection {
       this.initPromise = null;
     }
   }
+
+  public supportsCompletions() { return this.completionSupport; }
 
   public close(): void {
     this.rejectAllPending(new Error(`Downstream "${this.serverId}" connection closed.`));
@@ -264,6 +268,7 @@ class HttpMcpSession {
   private sessionId: string | null = null;
   private nextId = 1;
   private initialized = false;
+  private completionSupport = false;
 
   constructor(
     private readonly url: string,
@@ -341,6 +346,7 @@ class HttpMcpSession {
     if (res.error) {
       throw new Error(`HTTP MCP initialize failed: ${res.error.message}`);
     }
+    this.completionSupport = Boolean(res.result?.capabilities && (res.result.capabilities as Record<string, unknown>).completions);
     await this.notify('notifications/initialized', {});
     this.initialized = true;
     const serverInfo =
@@ -349,6 +355,8 @@ class HttpMcpSession {
         : undefined;
     return { serverInfo };
   }
+
+  public supportsCompletions() { return this.completionSupport; }
 }
 
 export class DownstreamPool {
@@ -529,6 +537,24 @@ export class DownstreamPool {
     const session = this.getHttpSession(server, resolvedHeaders);
     await session.ensureInitialized();
     return session.request('prompts/get', params, 30000);
+  }
+
+  public async complete(
+    server: McpServer,
+    params: Record<string, unknown>,
+    resolvedEnv: Record<string, string>,
+    resolvedHeaders: Record<string, string>
+  ): Promise<JsonRpcResponse> {
+    if (server.protocol === 'stdio') {
+      const conn = this.getStdioConnection(server, resolvedEnv);
+      await conn.ensureInitialized();
+      if (!conn.supportsCompletions()) throw new Error('Completion is not available');
+      return conn.request('completion/complete', params, 30000);
+    }
+    const session = this.getHttpSession(server, resolvedHeaders);
+    await session.ensureInitialized();
+    if (!session.supportsCompletions()) throw new Error('Completion is not available');
+    return session.request('completion/complete', params, 30000);
   }
 
   public disconnect(serverId: string): void {

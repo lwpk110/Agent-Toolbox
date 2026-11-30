@@ -1776,6 +1776,143 @@ networkTest('resources/read forwards to the listed incumbent through both MCP HT
   expect(g.logs().includes(token)).toBe(false);
 });
 
+networkTest('completion/complete follows current public identities through both MCP HTTP routes', async () => {
+  const g = await gateway();
+  for (const name of ['alpha', 'beta', 'gamma']) {
+    const added = await fetch(`${g.url}/api/v1/servers`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name, protocol: 'stdio', commandOrUrl: 'node',
+        args: ['--import', 'tsx/esm', path.resolve('tests/fixtures/completion-mcp.ts'), name],
+        defaultMode: 'pinned', connectOnStart: true }),
+    });
+    expect(added.ok).toBe(true);
+  }
+  const rpc = async (route: string, method: string, params?: unknown) => JSON.parse((await g.rpc({ jsonrpc: '2.0', id: method, method, ...(params === undefined ? {} : { params }) }, 'Codex CLI', route)).text);
+  const prompt = (name: string) => ({ ref: { type: 'ref/prompt', name }, argument: { name: 'who', value: 'Ad' }, context: { arguments: { lang: 'zh' } } });
+  for (const route of ['/api/mcp/messages', '/api/mcp/sse']) {
+    const initialized = await rpc(route, 'initialize', { protocolVersion: '2025-06-18', clientInfo: { name: 'fixture-host' } });
+    expect(initialized.result.capabilities).toEqual({ tools: { listChanged: true }, resources: {}, prompts: {}, completions: {} });
+    const listedPrompts = (await rpc(route, 'prompts/list')).result.prompts as Array<{ name: string }>;
+    expect(listedPrompts.map(item => item.name)).toEqual(['alpha__greet', 'beta__greet', 'gamma__flag']);
+    expect(listedPrompts.some(item => item.name === 'github__review_pr')).toBe(false);
+    const listedResources = (await rpc(route, 'resources/list')).result.resources as Array<{ uri: string }>;
+    expect(listedResources.map(item => item.uri)).toEqual(['fixture://tmpl/solid', 'fixture://beta/concrete', 'fixture://gamma/only']);
+    expect(listedResources.some(item => item.uri === 'repo://dev-team/agent-toolbox-hub/README.md')).toBe(false);
+    const listedTemplates = (await rpc(route, 'resources/templates/list')).result.resourceTemplates as Array<{ uriTemplate: string }>;
+    expect(listedTemplates.some(item => item.uriTemplate.includes('toolbox-resource://'))).toBe(false);
+    const alpha = await rpc(route, 'completion/complete', prompt('alpha__greet'));
+    expect(alpha.result.completion.values).toEqual(['alpha:ref/prompt:greet:who:Ad:{"lang":"zh"}']);
+    const beta = await rpc(route, 'completion/complete', prompt('beta__greet'));
+    expect(beta.result.completion.values).toEqual(['beta:ref/prompt:greet:who:Ad:{"lang":"zh"}']);
+    expect((await rpc(route, 'completion/complete', prompt('greet'))).error.code).toBe(-32602);
+    const capped = await rpc(route, 'completion/complete', { ref: { type: 'ref/prompt', name: 'alpha__greet' }, argument: { name: 'who', value: 'many' } });
+    expect(capped.result.completion.values.length).toBe(100);
+    expect(capped.result.completion.values[0]).toBe('alpha-suggestion-0');
+    expect(capped.result.completion.values[99]).toBe('alpha-suggestion-99');
+    expect(capped.result.completion.total).toBe(101);
+    expect(capped.result.completion.hasMore).toBe(true);
+
+    for (const [uri, expected] of [
+      ['fixture://tmpl/solid', 'beta'], ['fixture://tmpl/{id}', 'alpha'],
+      ['fixture://tmpl/other', 'alpha'], ['fixture://alpha/x', 'alpha'], ['fixture://beta/y', 'beta'],
+    ] as const) {
+      const response = await rpc(route, 'completion/complete', { ref: { type: 'ref/resource', uri }, argument: { name: 'id', value: 'x' } });
+      expect(response.result.completion.values[0].startsWith(`${expected}:ref/resource:${uri}:id:x:`)).toBe(true);
+    }
+    for (const params of [
+      { ref: { type: 'ref/resource', uri: 'Fixture://tmpl/{id}' }, argument: { name: 'id', value: 'x' } },
+      { ref: { type: 'ref/resource', uri: 'Fixture://tmpl/other' }, argument: { name: 'id', value: 'x' } },
+      { ref: { type: 'ref/prompt', name: 'gamma__flag' }, argument: { name: 'who', value: 'x' } },
+      { ref: { type: 'ref/resource', uri: 'fixture://gamma/{id}' }, argument: { name: 'id', value: 'x' } },
+      { ref: { type: 'ref/resource', uri: 'fixture://gamma/only' }, argument: { name: 'id', value: 'x' } },
+      { ref: { type: 'ref/other', name: 'x' }, argument: { name: 'id', value: 'x' } },
+      { ref: { type: 'ref/resource', uri: 'fixture://nobody/missing' }, argument: { name: 'id', value: 'x' } },
+      { ref: { type: 'ref/prompt', name: 'alpha__greet' } },
+      { ref: { type: 'ref/prompt', name: 'alpha__not_listed' }, argument: { name: 'who', value: 'x' } },
+      { ref: { type: 'ref/prompt', name: 'alpha__greet' }, argument: { name: 'who', value: 1 } },
+      { ref: { type: 'ref/prompt', name: 'alpha__greet' }, argument: { name: 'who', value: 'x' }, context: { arguments: { lang: 1 } } },
+      { ref: { type: 'ref/prompt', name: 'alpha__greet' }, argument: { name: 'who', value: 'x' }, context: [] },
+      { ref: { type: 'ref/prompt', name: 'alpha__greet' }, argument: { name: 'who', value: 'x' }, context: { arguments: [] } },
+    ]) expect((await rpc(route, 'completion/complete', params)).error.code).toBe(-32602);
+
+    const readAndComplete = async (uri: string) => ({
+      read: await rpc(route, 'resources/read', { uri }),
+      complete: await rpc(route, 'completion/complete', { ref: { type: 'ref/resource', uri }, argument: { name: 'v', value: 'x' } }),
+    });
+    const expectListed = async (uri: string) => {
+      const { read, complete } = await readAndComplete(uri);
+      expect(read.result.contents[0].text).toBe(`alpha:${uri}`);
+      expect(complete.result.completion.values[0].startsWith(`alpha:ref/resource:${uri}:`)).toBe(true);
+    };
+    const expectUnlisted = async (uri: string) => {
+      const { read, complete } = await readAndComplete(uri);
+      expect(read.error.code).toBe(-32602);
+      expect(complete.error.code).toBe(-32602);
+    };
+    await expectUnlisted('app://s?page=2');
+    await expectListed('app://s?q=a&page=2');
+    await expectUnlisted('app://s?q=');
+    await expectUnlisted('app://s?q=&page=2');
+    for (const uri of ['m;page=2;lang=en', 'm;lang=en', 'm;foo']) await expectListed(uri);
+    await expectUnlisted('m');
+    for (const uri of ['foo/a,b', 'foo/a']) await expectListed(uri);
+    const tools = (await rpc(route, 'tools/list')).result.tools as Array<{ name: string }>;
+    for (const service of ['alpha', 'beta', 'gamma']) {
+      expect(tools.some(tool => tool.name === `${service}__safe`)).toBe(true);
+      const called = await rpc(route, 'tools/call', { name: `${service}__safe`, arguments: {} });
+      expect(JSON.parse(called.result.content[0].text).content[0].text).toBe(`${service}-safe-result`);
+    }
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const listed = (await rpc(route, 'resources/templates/list')).result.resourceTemplates as Array<{ uriTemplate: string }>;
+      if (listed.some(template => template.uriTemplate === 'fixture://alpha/refreshed/{name}')) break;
+      await delay(20);
+    }
+    expect((await rpc(route, 'completion/complete', prompt('alpha__greet'))).result.completion.values[0].startsWith('alpha:')).toBe(true);
+  }
+  const disabled = await fetch(`${g.url}/api/v1/servers/alpha`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ enabled: false }) });
+  expect(disabled.ok).toBe(true);
+  expect((await rpc('/api/mcp/messages', 'completion/complete', prompt('alpha__greet'))).error.code).toBe(-32602);
+  const betaTemplate = await rpc('/api/mcp/messages', 'completion/complete', { ref: { type: 'ref/resource', uri: 'fixture://tmpl/{id}' }, argument: { name: 'id', value: 'x' } });
+  expect(betaTemplate.result.completion.values[0].startsWith('beta:')).toBe(true);
+  const betaExpanded = await rpc('/api/mcp/messages', 'completion/complete', { ref: { type: 'ref/resource', uri: 'fixture://tmpl/other' }, argument: { name: 'id', value: 'x' } });
+  expect(betaExpanded.result.completion.values[0].startsWith('beta:')).toBe(true);
+  expect((await rpc('/api/mcp/messages', 'completion/complete', { ref: { type: 'ref/resource', uri: 'fixture://alpha/x' }, argument: { name: 'name', value: 'x' } })).error.code).toBe(-32602);
+  expect((await rpc('/api/mcp/messages', 'completion/complete', prompt('beta__greet'))).result.completion.values[0].startsWith('beta:')).toBe(true);
+  expect((await rpc('/api/mcp/messages', 'completion/complete', { ref: { type: 'ref/resource', uri: 'fixture://tmpl/solid' }, argument: { name: 'id', value: 'x' } })).result.completion.values[0].startsWith('beta:')).toBe(true);
+  expect(g.logs().includes('completion-private-description')).toBe(false);
+  expect(g.logs().includes('gamma-should-not-complete')).toBe(false);
+  expect(g.logs().includes(token)).toBe(false);
+});
+
+networkTest('completion routing follows the next listed template owner after quarantine reload', async () => {
+  const g = await gateway();
+  for (const name of ['alpha', 'beta']) {
+    const added = await fetch(`${g.url}/api/v1/servers`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name, protocol: 'stdio', commandOrUrl: 'node',
+        args: ['--import', 'tsx/esm', path.resolve('tests/fixtures/completion-mcp.ts'), name],
+        defaultMode: 'pinned', connectOnStart: true }),
+    });
+    expect(added.ok).toBe(true);
+  }
+  const rpc = async (method: string, params?: unknown) => JSON.parse((await g.rpc({ jsonrpc: '2.0', id: method, method, ...(params === undefined ? {} : { params }) })).text);
+  const before = await rpc('completion/complete', { ref: { type: 'ref/resource', uri: 'fixture://tmpl/{id}' }, argument: { name: 'id', value: 'x' } });
+  expect(before.result.completion.values[0].startsWith('alpha:')).toBe(true);
+  await stop(g.child);
+  const persisted = JSON.parse(fs.readFileSync(path.join(g.dir, 'state.json'), 'utf8'));
+  persisted.servers.find((server: any) => server.id === 'alpha').state = 'quarantined';
+  fs.writeFileSync(path.join(g.dir, 'state.json'), JSON.stringify(persisted));
+  await g.start();
+  const state: any = await (await fetch(`${g.url}/api/v1/state`)).json();
+  expect(state.data.servers.find((server: any) => server.id === 'alpha').state).toBe('quarantined');
+  const after = await rpc('completion/complete', { ref: { type: 'ref/resource', uri: 'fixture://tmpl/{id}' }, argument: { name: 'id', value: 'x' } });
+  expect(after.result.completion.values[0].startsWith('beta:')).toBe(true);
+  const expanded = await rpc('completion/complete', { ref: { type: 'ref/resource', uri: 'fixture://tmpl/other' }, argument: { name: 'id', value: 'x' } });
+  expect(expanded.result.completion.values[0].startsWith('beta:')).toBe(true);
+  expect(g.logs().includes('completion-private-description')).toBe(false);
+  expect(g.logs().includes(token)).toBe(false);
+});
+
 networkTest('resource templates list and route reads through both MCP HTTP routes', async () => {
   const g = await gateway();
   for (const name of ['alpha', 'beta']) {
@@ -1791,7 +1928,7 @@ networkTest('resource templates list and route reads through both MCP HTTP route
   const templatesAt = async (route: string) => (await rpc(route, 'resources/templates/list')).result.resourceTemplates as Array<{ name: string; uriTemplate: string }>;
   for (const route of ['/api/mcp/messages', '/api/mcp/sse']) {
     const initialized = await rpc(route, 'initialize', { protocolVersion: '2025-06-18', clientInfo: { name: 'fixture-host' } });
-    expect(initialized.result.capabilities).toEqual({ tools: { listChanged: true }, resources: {}, prompts: {} });
+    expect(initialized.result.capabilities).toEqual({ tools: { listChanged: true }, resources: {}, prompts: {}, completions: {} });
     const templates = await templatesAt(route);
     const publicNames = (uriTemplate: string) => templates.filter(item => item.uriTemplate === uriTemplate).map(item => item.name);
     expect(publicNames('fixture://tmpl/{id}')).toEqual(['alpha__tmpl']);
@@ -1818,7 +1955,7 @@ networkTest('resource templates list and route reads through both MCP HTTP route
       expect(rejected.error.code).toBe(-32602);
       expect(rejected.error.message.includes('resource-template-private-description')).toBe(false);
     }
-    expect((await rpc(route, 'completion/complete', {})).error.code).toBe(-32601);
+    expect((await rpc(route, 'completion/complete', {})).error.code).toBe(-32602);
     const tools = (await rpc(route, 'tools/list')).result.tools as Array<{ name: string }>;
     for (const service of ['alpha', 'beta']) {
       expect(tools.some(tool => tool.name === `${service}__safe`)).toBe(true);

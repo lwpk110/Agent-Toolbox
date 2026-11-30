@@ -124,7 +124,9 @@ export function createMcpHandler(store: GatewayStore) {
     const hostName = context.hostName || msg.params?.clientInfo?.name || 'Unknown Host';
     let response: any;
     try {
-      if (msg.params !== undefined && !isObject(msg.params)) throw new RpcError(-32602, 'Invalid params');
+      if (msg.params !== undefined && !isObject(msg.params)) {
+        throw new RpcError(-32602, msg.method === 'completion/complete' ? 'Invalid completion/complete params' : 'Invalid params');
+      }
       const params = msg.params || {};
       let result: unknown;
       switch (msg.method) {
@@ -132,7 +134,7 @@ export function createMcpHandler(store: GatewayStore) {
           if (typeof params.protocolVersion !== 'string' || !isObject(params.clientInfo) || typeof params.clientInfo.name !== 'string') throw new RpcError(-32602, 'Invalid initialize params');
           result = {
             protocolVersion: ['2025-06-18', '2025-03-26', '2024-11-05'].includes(params.protocolVersion) ? params.protocolVersion : '2025-06-18',
-            capabilities: { tools: { listChanged: true }, resources: {}, prompts: {} },
+            capabilities: { tools: { listChanged: true }, resources: {}, prompts: {}, completions: {} },
             serverInfo: { name: 'agent-toolbox', version: '0.0.0' },
           };
           break;
@@ -149,6 +151,21 @@ export function createMcpHandler(store: GatewayStore) {
           if (typeof params.name !== 'string' || (params.arguments !== undefined && !isObject(params.arguments))) throw new RpcError(-32602, 'Invalid prompts/get params');
           result = await store.getMcpPrompt(params.name, params.arguments);
           break;
+        case 'completion/complete': {
+          const ref = params.ref;
+          const argument = params.argument;
+          const contextValid = params.context === undefined || (isObject(params.context)
+            && (params.context.arguments === undefined || (isObject(params.context.arguments)
+              && Object.values(params.context.arguments).every(value => typeof value === 'string'))));
+          if (!isObject(ref) || !contextValid || !isObject(argument)
+            || typeof argument.name !== 'string' || typeof argument.value !== 'string'
+            || !((ref.type === 'ref/prompt' && typeof ref.name === 'string')
+              || (ref.type === 'ref/resource' && typeof ref.uri === 'string'))) {
+            throw new RpcError(-32602, 'Invalid completion/complete params');
+          }
+          result = await store.completeMcp({ ref, argument, ...(params.context === undefined ? {} : { context: params.context }) });
+          break;
+        }
         case 'tools/call': {
           if (typeof params.name !== 'string' || (params.arguments !== undefined && !isObject(params.arguments))) throw new RpcError(-32602, 'Invalid tools/call params');
           let name = canonicalizeMcpName(params.name);

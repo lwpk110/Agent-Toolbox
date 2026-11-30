@@ -18,7 +18,14 @@ function invalidReason(kind: CapabilityKind, item: unknown): string | undefined 
       if (typeof uri !== 'string' || !uri || /[\s\x00-\x1f\x7f]/.test(uri)) return kind === 'resource' ? 'invalid uri' : 'invalid uriTemplate';
       // URL parses absolute URIs including custom schemes; decodeURI rejects malformed escapes
       // which WHATWG URL intentionally preserves (for example fixture://host/%).
-      new URL(uri);
+      // SDK-style templates such as m{;lang,page} or foo/{var*} are valid uriTemplates but
+      // not WHATWG absolute URLs; keep them if they still decode and pass isValidUriTemplate.
+      try { new URL(uri); }
+      catch {
+        if (kind !== 'resourceTemplate' || !uri.includes('{') || !isValidUriTemplate(uri)) {
+          return kind === 'resource' ? 'invalid uri' : 'invalid uriTemplate';
+        }
+      }
       decodeURI(uri);
       if (kind === 'resourceTemplate' && !isValidUriTemplate(uri)) return 'invalid uriTemplate';
     } catch { return kind === 'resource' ? 'invalid uri' : 'invalid uriTemplate'; }
