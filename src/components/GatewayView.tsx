@@ -1,10 +1,11 @@
-import { Fragment, useMemo, useState, type CSSProperties } from 'react';
+import { Fragment, useEffect, useMemo, useState, type CSSProperties } from 'react';
 import type {
   ExposureMode,
   GatewayStateSnapshot,
   McpServer,
   TransportProtocol,
 } from '../types/toolbox';
+import { api } from '../lib/api';
 import { ProtoIcon } from './ProtoIcon';
 import { DataOriginTag, ProtoMore, ProtoSeg, ProtoStatus, ProtoSwitch, ProtoTip } from './ProtoPrimitives';
 import { ModalDialog } from './ModalDialog';
@@ -117,6 +118,24 @@ export function GatewayView({
   onPingServer,
   onResolveHitl,
 }: GatewayViewProps) {
+  const [instructionsDraft, setInstructionsDraft] = useState(state.mcpGatewayInstructions ?? '');
+  const [instructionsSetting, setInstructionsSetting] = useState(state.mcpGatewayInstructions);
+  const [instructionsBusy, setInstructionsBusy] = useState(false);
+  const [instructionsError, setInstructionsError] = useState('');
+  useEffect(() => {
+    setInstructionsSetting(state.mcpGatewayInstructions);
+    setInstructionsDraft(state.mcpGatewayInstructions ?? '');
+  }, [state.mcpGatewayInstructions]);
+  async function saveInstructions(value: string | null) {
+    setInstructionsBusy(true);
+    setInstructionsError('');
+    try {
+      const saved = await api.updateMcpInstructions(value);
+      setInstructionsSetting(saved.instructions);
+      setInstructionsDraft(saved.instructions ?? '');
+    } catch (error) { setInstructionsError(error instanceof Error ? error.message : '保存失败'); }
+    finally { setInstructionsBusy(false); }
+  }
   const [filter, setFilter] = useState<'all' | 'ok' | 'quarantined'>('all');
   const [query, setQuery] = useState('');
   const [expanded, setExpanded] = useState<Record<string, boolean>>({ github: true, scraper: true });
@@ -354,6 +373,18 @@ export function GatewayView({
           </div>
         </section>
       )}
+
+      <details className="box">
+        <summary className="box-h">网关使用说明</summary>
+        <div className="box-b">
+          <p>{instructionsSetting === null ? '当前使用默认说明。' : '当前使用自定义说明。'}保存后，下次宿主连接时生效。留空保存可清空网关说明。</p>
+          <label htmlFor="gateway-instructions">自定义网关说明</label>
+          <textarea id="gateway-instructions" rows={8} style={{ width: '100%' }} value={instructionsDraft} onChange={event => setInstructionsDraft(event.target.value)} />
+          <button className="btn pri" disabled={instructionsBusy} onClick={() => void saveInstructions(instructionsDraft)}>保存说明</button>
+          <button className="btn" disabled={instructionsBusy} onClick={() => void saveInstructions(null)}>恢复默认</button>
+          {instructionsError && <p role="alert">{instructionsError}</p>}
+        </div>
+      </details>
 
       {/* Quarantine Review */}
       {quarantinedServers.length > 0 && firstQuarantine ? (

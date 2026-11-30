@@ -47,6 +47,11 @@ export const api = {
     requestJson<{ ok: true; data: any[] }>(`/api/v1/registry/search?q=${encodeURIComponent(query)}`).then((r) => r.data),
   getState: () => requestJson<{ ok: true; data: GatewayStateSnapshot }>('/api/v1/state').then((r) => r.data),
 
+  updateMcpInstructions: (instructions: string | null) =>
+    requestJson<{ ok: true; data: { instructions: string | null } }>('/api/v1/settings/mcp-instructions', {
+      method: 'PUT', body: JSON.stringify({ instructions }),
+    }).then(r => r.data),
+
   updateVisibility: (patch: Partial<VisibilitySettings>) =>
     requestJson<{ ok: true; data: VisibilitySettings }>('/api/v1/settings/visibility', {
       method: 'PUT',
