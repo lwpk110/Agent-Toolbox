@@ -1,3 +1,4 @@
+import { onMcpCancellation, mcpCancellation, isCancellableMethod } from './mcpCancellation';
 import type { DownstreamProgress, ProgressFactory } from './mcpProgress';
 import { validatedCapabilities } from './capabilityMetadata';
 import { guardedFetch } from './outboundUrlGuard';
@@ -151,6 +152,7 @@ class StdioMcpConnection {
   }
 
   public request(method: string, params?: Record<string, unknown>, timeoutMs = 15000, progress?: DownstreamProgress): Promise<JsonRpcResponse> {
+    if (isCancellableMethod(method)) mcpCancellation.getStore()?.throwIfAborted();
     this.ensureProcess();
     if (!this.child || !this.child.stdin.writable) {
       return Promise.reject(new Error(`Downstream "${this.serverId}" stdin is not writable.`));
@@ -164,6 +166,7 @@ class StdioMcpConnection {
       ...(params !== undefined ? { params } : {}),
     });
 
+    let unbind = () => {};
     return new Promise<JsonRpcResponse>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
@@ -171,6 +174,12 @@ class StdioMcpConnection {
       }, timeoutMs);
 
       this.pending.set(id, { resolve, reject, timer, progress });
+      unbind = onMcpCancellation(method, reason => {
+        if (!this.pending.delete(id)) return;
+        clearTimeout(timer);
+        this.notify('notifications/cancelled', { requestId: id, ...(reason === undefined ? {} : { reason }) });
+        reject(new Error('MCP request cancelled'));
+      });
       this.child!.stdin.write(`${payload}\n`, (err) => {
         if (err) {
           clearTimeout(timer);
@@ -178,7 +187,7 @@ class StdioMcpConnection {
           reject(err);
         }
       });
-    });
+    }).finally(() => unbind());
   }
 
   public notify(method: string, params?: Record<string, unknown>): void {
@@ -321,7 +330,9 @@ class HttpMcpSession {
     progress?: DownstreamProgress
   ): Promise<JsonRpcResponse> {
     const id = this.nextId++;
+    if (isCancellableMethod(method)) mcpCancellation.getStore()?.throwIfAborted();
     const controller = new AbortController();
+    const unbind = onMcpCancellation(method, () => controller.abort());
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const reqHeaders: Record<string, string> = {
@@ -351,6 +362,7 @@ class HttpMcpSession {
       }
       return await parseHttpMcpResponse(res, id, progress);
     } finally {
+      unbind();
       clearTimeout(timer);
     }
   }

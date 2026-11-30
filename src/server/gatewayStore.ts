@@ -1,3 +1,4 @@
+import { onMcpCancellation } from './mcpCancellation';
 import type { ProgressFactory } from './mcpProgress';
 import { TOOLBOX_MCP_INSTRUCTIONS } from './mcpInstructions';
 import { validatedCapabilities } from './capabilityMetadata';
@@ -1401,7 +1402,7 @@ export class GatewayStore {
 
   private pendingApprovals: HitlApproval[] = [];
   private hitlWaiters = new Map<string, {
-    resolve: (decision: 'approve' | 'reject' | 'timeout') => void;
+    resolve: (decision: 'approve' | 'reject' | 'timeout' | 'cancelled') => void;
     binding: { toolName: string; argsPreview: string; host: string; sessionId?: string };
     timer: ReturnType<typeof setTimeout>;
   }>();
@@ -3143,9 +3144,11 @@ export class GatewayStore {
     return approval;
   }
 
-  public awaitHitlDecision(approval: HitlApproval): Promise<'approve' | 'reject' | 'timeout'> {
+  public awaitHitlDecision(approval: HitlApproval): Promise<'approve' | 'reject' | 'timeout' | 'cancelled'> {
     return new Promise(resolve => {
+      let unbind = () => {};
       const timer = setTimeout(() => {
+        unbind();
         const item = this.pendingApprovals.find(entry => entry.id === approval.id);
         if (item && item.status === 'pending') item.status = 'rejected';
         this.hitlWaiters.delete(approval.id);
@@ -3154,6 +3157,7 @@ export class GatewayStore {
       }, this.hitlTimeoutMs());
       this.hitlWaiters.set(approval.id, {
         resolve: decision => {
+          unbind();
           clearTimeout(timer);
           resolve(decision);
         },
@@ -3164,6 +3168,14 @@ export class GatewayStore {
           sessionId: approval.sessionId,
         },
         timer,
+      });
+      unbind = onMcpCancellation('tools/call', () => {
+        const waiter = this.hitlWaiters.get(approval.id);
+        if (!waiter) return;
+        this.pendingApprovals = this.pendingApprovals.filter(item => item.id !== approval.id);
+        this.hitlWaiters.delete(approval.id);
+        waiter.resolve('cancelled');
+        this.emitEvent('hitl.resolved', { approvalId: approval.id, decision: 'cancelled' });
       });
     });
   }

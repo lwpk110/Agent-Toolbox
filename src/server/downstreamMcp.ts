@@ -1,3 +1,4 @@
+import { onMcpCancellation, mcpCancellation, isCancellableMethod } from './mcpCancellation';
 import type { DownstreamProgress, ProgressFactory } from './mcpProgress';
 import { validatedCapabilities } from './capabilityMetadata';
 import { mapDiscoveredPrompts, mapDiscoveredResourceTemplates, mapDiscoveredResources } from './downstreamPool';
@@ -82,7 +83,9 @@ class StdioSession {
 
   request(method: string, params: unknown, progress?: DownstreamProgress): Promise<any> {
     if (this.failed) return Promise.reject(this.failed);
+    if (isCancellableMethod(method)) mcpCancellation.getStore()?.throwIfAborted();
     const id = ++this.sequence;
+    let unbind = () => {};
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
@@ -91,7 +94,13 @@ class StdioSession {
       }, Number(process.env.TOOLBOX_DOWNSTREAM_TIMEOUT_MS) || 30000);
       this.pending.set(id, { resolve, reject, timer, progress });
       this.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
-    });
+      unbind = onMcpCancellation(method, reason => {
+        if (!this.pending.delete(id)) return;
+        clearTimeout(timer);
+        this.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: id, ...(reason === undefined ? {} : { reason }) } }) + '\n');
+        reject(new Error('MCP request cancelled'));
+      });
+    }).finally(() => unbind());
   }
 
   listsResources() { return this.resourceList; }

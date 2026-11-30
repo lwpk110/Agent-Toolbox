@@ -1717,7 +1717,7 @@ app.post('/api/mcp', async (req, res) => {
     });
     rememberMcpSession(req.body, response, sessionId, hostName);
     if (streaming) {
-      res.write(`event: message\ndata: ${JSON.stringify(response)}\n\n`);
+      if (response !== null) res.write(`event: message\ndata: ${JSON.stringify(response)}\n\n`);
       cleanup();
       res.end();
     } else if (response === null) res.status(202).end();
