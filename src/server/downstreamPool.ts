@@ -4,6 +4,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'child_process';
 import type {
   McpPrompt,
   McpResource,
+  McpResourceTemplate,
   McpServer,
   McpToolAnnotations,
 } from '../types/toolbox';
@@ -19,6 +20,7 @@ export interface DownstreamDiscoveredTool {
 export interface DownstreamDiscoverResult {
   tools: DownstreamDiscoveredTool[];
   resources: McpResource[];
+  resourceTemplates: McpResourceTemplate[];
   prompts: McpPrompt[];
   latencyMs: number;
   serverInfo?: { name?: string; version?: string };
@@ -400,10 +402,12 @@ export class DownstreamPool {
         throw new Error(toolsRes.error.message);
       }
       const resourcesRes = await conn.request('resources/list', {}).catch(() => ({ jsonrpc: '2.0', result: {} }));
+      const resourceTemplatesRes = await conn.request('resources/templates/list', {}).catch(() => ({ jsonrpc: '2.0', result: {} }));
       const promptsRes = await conn.request('prompts/list', {}).catch(() => ({ jsonrpc: '2.0', result: {} }));
       return {
         tools: mapDiscoveredTools(toolsRes.result, server.id),
         resources: mapDiscoveredResources(resourcesRes.result, server.id),
+        resourceTemplates: mapDiscoveredResourceTemplates(resourceTemplatesRes.result, server.id),
         prompts: mapDiscoveredPrompts(promptsRes.result, server.id),
         latencyMs: Math.max(1, Date.now() - start),
         serverInfo,
@@ -417,10 +421,12 @@ export class DownstreamPool {
       throw new Error(toolsRes.error.message);
     }
     const resourcesRes = await session.request('resources/list', {}).catch(() => ({ jsonrpc: '2.0', result: {} }));
+    const resourceTemplatesRes = await session.request('resources/templates/list', {}).catch(() => ({ jsonrpc: '2.0', result: {} }));
     const promptsRes = await session.request('prompts/list', {}).catch(() => ({ jsonrpc: '2.0', result: {} }));
     return {
       tools: mapDiscoveredTools(toolsRes.result, server.id),
       resources: mapDiscoveredResources(resourcesRes.result, server.id),
+      resourceTemplates: mapDiscoveredResourceTemplates(resourceTemplatesRes.result, server.id),
       prompts: mapDiscoveredPrompts(promptsRes.result, server.id),
       latencyMs: Math.max(1, Date.now() - start),
       serverInfo,
@@ -577,6 +583,23 @@ export function mapDiscoveredResources(result: Record<string, unknown> | undefin
     out.push({
       uri: obj.uri,
       name: typeof obj.name === 'string' && obj.name.trim() ? obj.name : obj.uri,
+      mimeType: typeof obj.mimeType === 'string' ? obj.mimeType : 'text/plain',
+      description: typeof obj.description === 'string' ? obj.description : '',
+    });
+  }
+  return out;
+}
+
+export function mapDiscoveredResourceTemplates(result: Record<string, unknown> | undefined, serviceId: string): McpResourceTemplate[] {
+  const raw = Array.isArray(result?.resourceTemplates) ? result.resourceTemplates : [];
+  const out: McpResourceTemplate[] = [];
+  for (const item of validatedCapabilities(serviceId, 'resourceTemplate', raw)) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    if (typeof obj.uriTemplate !== 'string' || !obj.uriTemplate || typeof obj.name !== 'string' || !obj.name.trim()) continue;
+    out.push({
+      uriTemplate: obj.uriTemplate,
+      name: obj.name,
       mimeType: typeof obj.mimeType === 'string' ? obj.mimeType : 'text/plain',
       description: typeof obj.description === 'string' ? obj.description : '',
     });

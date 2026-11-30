@@ -1775,3 +1775,111 @@ networkTest('resources/read forwards to the listed incumbent through both MCP HT
   expect(g.logs().includes('resource-uri-private-description')).toBe(false);
   expect(g.logs().includes(token)).toBe(false);
 });
+
+networkTest('resource templates list and route reads through both MCP HTTP routes', async () => {
+  const g = await gateway();
+  for (const name of ['alpha', 'beta']) {
+    const added = await fetch(`${g.url}/api/v1/servers`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name, protocol: 'stdio', commandOrUrl: 'node',
+        args: ['--import', 'tsx/esm', path.resolve('tests/fixtures/resource-template-mcp.ts'), name],
+        defaultMode: 'pinned', connectOnStart: true }),
+    });
+    expect(added.ok).toBe(true);
+  }
+  const rpc = async (route: string, method: string, params?: unknown) => JSON.parse((await g.rpc({ jsonrpc: '2.0', id: method, method, ...(params === undefined ? {} : { params }) }, 'Codex CLI', route)).text);
+  const templatesAt = async (route: string) => (await rpc(route, 'resources/templates/list')).result.resourceTemplates as Array<{ name: string; uriTemplate: string }>;
+  for (const route of ['/api/mcp/messages', '/api/mcp/sse']) {
+    const initialized = await rpc(route, 'initialize', { protocolVersion: '2025-06-18', clientInfo: { name: 'fixture-host' } });
+    expect(initialized.result.capabilities).toEqual({ tools: { listChanged: true }, resources: {}, prompts: {} });
+    const templates = await templatesAt(route);
+    const publicNames = (uriTemplate: string) => templates.filter(item => item.uriTemplate === uriTemplate).map(item => item.name);
+    expect(publicNames('fixture://tmpl/{id}')).toEqual(['alpha__tmpl']);
+    expect(publicNames('fixture://alpha/{name}')).toEqual(['alpha__alpha_tmpl']);
+    expect(publicNames('fixture://beta/{name}')).toEqual(['beta__beta_tmpl']);
+    expect(publicNames('fixture://doc/{id}')).toEqual(['alpha__doc']);
+    expect(publicNames('fixture://doc/{name}')).toEqual(['beta__doc']);
+    expect(templates.some(item => item.uriTemplate.startsWith('fixture://bad/'))).toBe(false);
+    expect(templates.some(item => item.uriTemplate.includes('toolbox-resource://'))).toBe(false);
+    const resources = (await rpc(route, 'resources/list')).result.resources as Array<{ name: string; uri: string }>;
+    expect(resources.some(item => item.uri === 'fixture://tmpl/solid' && item.name === 'beta__solid')).toBe(true);
+
+    for (const [uri, expected] of [
+      ['fixture://tmpl/other', 'alpha:fixture://tmpl/other'],
+      ['fixture://alpha/x', 'alpha:fixture://alpha/x'],
+      ['fixture://beta/y', 'beta:fixture://beta/y'],
+      ['fixture://doc/1', 'alpha:fixture://doc/1'],
+      ['fixture://tmpl/solid', 'beta:fixture://tmpl/solid'],
+    ] as const) {
+      expect((await rpc(route, 'resources/read', { uri })).result.contents[0].text).toBe(expected);
+    }
+    for (const uri of ['fixture://nobody/missing', 'fixture://tmpl/a/b', 'fixture://tmpl/', 'Fixture://tmpl/other', 'fixture://bad/x']) {
+      const rejected = await rpc(route, 'resources/read', { uri });
+      expect(rejected.error.code).toBe(-32602);
+      expect(rejected.error.message.includes('resource-template-private-description')).toBe(false);
+    }
+    expect((await rpc(route, 'completion/complete', {})).error.code).toBe(-32601);
+    const tools = (await rpc(route, 'tools/list')).result.tools as Array<{ name: string }>;
+    for (const service of ['alpha', 'beta']) {
+      expect(tools.some(tool => tool.name === `${service}__safe`)).toBe(true);
+      const called = await rpc(route, 'tools/call', { name: `${service}__safe`, arguments: {} });
+      expect(JSON.parse(called.result.content[0].text).content[0].text).toBe(`${service}-safe-result`);
+    }
+    let refreshed: Array<{ uriTemplate: string }> = [];
+    for (let attempt = 0; attempt < 100; attempt++) {
+      refreshed = await templatesAt(route);
+      if (['alpha', 'beta'].every(service => refreshed.some(item => item.uriTemplate === `fixture://${service}/refreshed/{name}`))) break;
+      await delay(20);
+    }
+    expect(refreshed.some(item => item.uriTemplate === 'fixture://alpha/refreshed/{name}')).toBe(true);
+    expect((await rpc(route, 'resources/read', { uri: 'fixture://alpha/refreshed/z' })).result.contents[0].text).toBe('alpha:fixture://alpha/refreshed/z');
+  }
+  expect((await templatesAt('/api/mcp')).some(item => item.uriTemplate === 'fixture://tmpl/{id}' && item.name === 'alpha__tmpl')).toBe(true);
+  expect((await rpc('/api/mcp', 'resources/read', { uri: 'fixture://tmpl/other' })).result.contents[0].text).toBe('alpha:fixture://tmpl/other');
+
+  expect(g.logs()).toContain('resource template omitted: uriTemplate conflict');
+  expect(g.logs()).toContain('resource template omitted: invalid uriTemplate');
+  expect(g.logs().includes('resource-template-private-description')).toBe(false);
+  expect(g.logs().includes(token)).toBe(false);
+
+  const disabled = await fetch(`${g.url}/api/v1/servers/alpha`, {
+    method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ enabled: false }),
+  });
+  expect(disabled.ok).toBe(true);
+  for (const route of ['/api/mcp/messages', '/api/mcp/sse']) {
+    const templates = await templatesAt(route);
+    expect(templates.filter(item => item.uriTemplate === 'fixture://tmpl/{id}').map(item => item.name)).toEqual(['beta__tmpl']);
+    expect(templates.some(item => item.uriTemplate === 'fixture://alpha/{name}' || item.uriTemplate === 'fixture://doc/{id}')).toBe(false);
+    expect((await rpc(route, 'resources/read', { uri: 'fixture://tmpl/other' })).result.contents[0].text).toBe('beta:fixture://tmpl/other');
+    expect((await rpc(route, 'resources/read', { uri: 'fixture://doc/1' })).result.contents[0].text).toBe('beta:fixture://doc/1');
+    expect((await rpc(route, 'resources/read', { uri: 'fixture://alpha/x' })).error.code).toBe(-32602);
+    expect((await rpc(route, 'resources/read', { uri: 'fixture://beta/y' })).result.contents[0].text).toBe('beta:fixture://beta/y');
+    expect((await rpc(route, 'resources/read', { uri: 'fixture://tmpl/solid' })).result.contents[0].text).toBe('beta:fixture://tmpl/solid');
+  }
+
+  const enabled = await fetch(`${g.url}/api/v1/servers/alpha`, {
+    method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ enabled: true }),
+  });
+  expect(enabled.ok).toBe(true);
+  await delay(100);
+  await stop(g.child);
+  const persisted = JSON.parse(fs.readFileSync(path.join(g.dir, 'state.json'), 'utf8'));
+  persisted.servers.find((server: any) => server.id === 'alpha').state = 'quarantined';
+  fs.writeFileSync(path.join(g.dir, 'state.json'), JSON.stringify(persisted));
+  await g.start();
+  const state: any = await (await fetch(`${g.url}/api/v1/state`)).json();
+  expect(state.data.servers.find((server: any) => server.id === 'alpha').state).toBe('quarantined');
+  for (const route of ['/api/mcp/messages', '/api/mcp/sse']) {
+    const templates = await templatesAt(route);
+    expect(templates.filter(item => item.uriTemplate === 'fixture://tmpl/{id}').map(item => item.name)).toEqual(['beta__tmpl']);
+    expect(templates.some(item => item.uriTemplate === 'fixture://alpha/{name}' || item.uriTemplate === 'fixture://doc/{id}')).toBe(false);
+    expect(templates.some(item => item.uriTemplate === 'fixture://doc/{name}')).toBe(true);
+    expect((await rpc(route, 'resources/read', { uri: 'fixture://tmpl/other' })).result.contents[0].text).toBe('beta:fixture://tmpl/other');
+    expect((await rpc(route, 'resources/read', { uri: 'fixture://doc/1' })).result.contents[0].text).toBe('beta:fixture://doc/1');
+    expect((await rpc(route, 'resources/read', { uri: 'fixture://alpha/x' })).error.code).toBe(-32602);
+    expect((await rpc(route, 'resources/read', { uri: 'fixture://beta/y' })).result.contents[0].text).toBe('beta:fixture://beta/y');
+    expect((await rpc(route, 'resources/read', { uri: 'fixture://tmpl/solid' })).result.contents[0].text).toBe('beta:fixture://tmpl/solid');
+  }
+  expect(g.logs().includes('resource-template-private-description')).toBe(false);
+  expect(g.logs().includes(token)).toBe(false);
+});

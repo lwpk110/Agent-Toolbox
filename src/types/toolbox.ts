@@ -64,6 +64,13 @@ export interface McpResource {
   description: string;
 }
 
+export interface McpResourceTemplate {
+  uriTemplate: string;
+  name: string;
+  mimeType: string;
+  description: string;
+}
+
 export interface McpPromptArgument {
   name: string;
   required?: boolean;
@@ -113,6 +120,7 @@ export interface McpServer {
   origin?: DataOrigin;
   tools: McpTool[];
   resources: McpResource[];
+  resourceTemplates: McpResourceTemplate[];
   prompts: McpPrompt[];
 }
 

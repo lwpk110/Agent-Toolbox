@@ -139,6 +139,7 @@ export function createMcpHandler(store: GatewayStore) {
         case 'ping': result = {}; break;
         case 'tools/list': await store.refreshMcpTools(); result = { tools: store.getMcpTools(hostName) }; break;
         case 'resources/list': result = { resources: store.getResourcesListForMcp() }; break;
+        case 'resources/templates/list': result = { resourceTemplates: store.getResourceTemplatesListForMcp() }; break;
         case 'prompts/list': result = { prompts: store.getPromptsListForMcp() }; break;
         case 'resources/read':
           if (typeof params.uri !== 'string') throw new RpcError(-32602, 'Invalid resources/read params');

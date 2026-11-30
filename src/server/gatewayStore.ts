@@ -1,4 +1,5 @@
 import { validatedCapabilities } from './capabilityMetadata';
+import { uriTemplateMatches } from './uriTemplateMatcher';
 import { checkOutboundUrl, guardedFetch } from './outboundUrlGuard';
 import { buildCodexTomlBlock } from './adapters/codex';
 import crypto from 'crypto';
@@ -31,6 +32,7 @@ import type {
   KnowledgeDoc,
   McpPrompt,
   McpResource,
+  McpResourceTemplate,
   McpServer,
   MiddlewareId,
   MiddlewareRule,
@@ -676,7 +678,7 @@ export class GatewayStore {
         name: 'fixture__echo', serverId: 'fixture', description: 'Echo text from the test fixture downstream',
         estimatedTokens: 100, mode: 'pinned', hitl: false, fingerprint: '', lockedFingerprint: '', readOnly: true,
         inputSchema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'], additionalProperties: false },
-      }], resources: [], prompts: [],
+      }], resources: [], resourceTemplates: [], prompts: [],
     },
     {
       id: 'github',
@@ -770,6 +772,7 @@ export class GatewayStore {
           description: '当前处于 Open 状态的 Pull Requests 摘要',
         },
       ],
+      resourceTemplates: [],
       prompts: [
         {
           name: 'github__review_pr',
@@ -811,6 +814,7 @@ export class GatewayStore {
         },
       ],
       resources: [],
+      resourceTemplates: [],
       prompts: [],
     },
     {
@@ -876,6 +880,7 @@ export class GatewayStore {
           description: '只读暴露核心业务表的列定义与索引元数据',
         },
       ],
+      resourceTemplates: [],
       prompts: [
         {
           name: 'postgres__analyze_slow_query',
@@ -918,6 +923,7 @@ export class GatewayStore {
         },
       ],
       resources: [],
+      resourceTemplates: [],
       prompts: [],
     },
     {
@@ -963,6 +969,7 @@ export class GatewayStore {
           description: '列出允许机器人发送通知的工程频道清单',
         },
       ],
+      resourceTemplates: [],
       prompts: [
         {
           name: 'slack__release_announce',
@@ -1460,6 +1467,7 @@ export class GatewayStore {
     for (const field of arrayFields) {
       if (Array.isArray(saved[field])) Object.assign(this, { [field]: saved[field] });
     }
+    this.servers = this.servers.map(server => ({ ...server, resourceTemplates: server.resourceTemplates ?? [] }));
     if (saved.vectorHealth && typeof saved.vectorHealth === 'object') this.vectorHealth = saved.vectorHealth as VectorHealthStats;
     if (saved.sync && typeof saved.sync === 'object') {
       this.sync = saved.sync as SyncStatus;
@@ -2094,6 +2102,7 @@ export class GatewayStore {
         },
       ],
       resources: [],
+      resourceTemplates: [],
       prompts: [],
     };
 
@@ -3224,8 +3233,9 @@ export class GatewayStore {
           const tools = await this.downstream.list(server);
           this.acceptDownstreamTools(server, tools);
           const resources = await this.downstream.listResources(server);
+          const resourceTemplates = await this.downstream.listResourceTemplates(server);
           const prompts = await this.downstream.listPrompts(server);
-          this.acceptDiscoveredMetadata(server, resources, prompts);
+          this.acceptDiscoveredMetadata(server, resources, prompts, resourceTemplates);
         } else {
           const synced = await this.syncRealServer(server.id);
           if (!synced.ok) throw new Error(synced.error || 'Remote MCP sync failed');
@@ -3261,7 +3271,7 @@ export class GatewayStore {
     }
   }
 
-  private acceptDiscoveredMetadata(server: McpServer, resources?: McpResource[], prompts?: McpPrompt[]) {
+  private acceptDiscoveredMetadata(server: McpServer, resources?: McpResource[], prompts?: McpPrompt[], resourceTemplates?: McpResourceTemplate[]) {
     const prefix = this.servicePrefix(server.id);
     if (resources) {
       const nextResources = resources.map(resource => ({ ...resource, name: `${prefix}${resource.name}` }));
@@ -3282,6 +3292,16 @@ export class GatewayStore {
         throw new RpcError(-32602, `Namespace collision in prompts for service ${server.id}`);
       }
       server.prompts = nextPrompts;
+    }
+    if (resourceTemplates) {
+      const nextTemplates = resourceTemplates.map(template => ({ ...template, name: `${prefix}${template.name}` }));
+      const names = nextTemplates.map(entry => entry.name);
+      if (new Set(names).size !== names.length || names.some(name => /^toolbox__/i.test(name)
+        || this.servers.some(other => other !== server && other.enabled && (other.resourceTemplates ?? []).some(entry => entry.name === name)))) {
+        server.resourceTemplates = [];
+        throw new RpcError(-32602, `Namespace collision in resource templates for service ${server.id}`);
+      }
+      server.resourceTemplates = nextTemplates;
     }
   }
 
@@ -4057,7 +4077,7 @@ export class GatewayStore {
       const quarantinedTool = detectedDrifts[0] || null;
 
       server.tools = nextTools;
-      this.acceptDiscoveredMetadata(server, discovered.resources, discovered.prompts);
+      this.acceptDiscoveredMetadata(server, discovered.resources, discovered.prompts, discovered.resourceTemplates);
 
       if (quarantinedTool && this.isMiddlewareEnabled('quarantine')) {
         server.state = 'quarantined';
@@ -4264,6 +4284,24 @@ export class GatewayStore {
     return this.getResourceEntriesForMcp().map(entry => entry.resource);
   }
 
+  private getResourceTemplateEntriesForMcp(): Array<{ server: McpServer; resourceTemplate: McpResourceTemplate }> {
+    const seenTemplates = new Set<string>();
+    return this.servers
+      .filter(server => server.enabled && server.state !== 'quarantined' && this.isOriginVisible(server.origin))
+      .flatMap(server => validatedCapabilities(server.id, 'resourceTemplate', server.resourceTemplates ?? []).flatMap(resourceTemplate => {
+        if (seenTemplates.has(resourceTemplate.uriTemplate)) {
+          console.warn(`[mcp] service ${JSON.stringify(server.id)} resource template omitted: uriTemplate conflict`);
+          return [];
+        }
+        seenTemplates.add(resourceTemplate.uriTemplate);
+        return [{ server, resourceTemplate }];
+      }));
+  }
+
+  public getResourceTemplatesListForMcp(): McpResourceTemplate[] {
+    return this.getResourceTemplateEntriesForMcp().map(entry => entry.resourceTemplate);
+  }
+
   private getPromptEntriesForMcp(): Array<{ server: McpServer; prompt: McpPrompt }> {
     return this.servers
       .filter((s) => s.enabled && s.state !== 'quarantined' && this.isOriginVisible(s.origin))
@@ -4275,7 +4313,8 @@ export class GatewayStore {
   }
 
   public async readMcpResource(uri: string) {
-    const entry = this.getResourceEntriesForMcp().find(item => item.resource.uri === uri);
+    const entry = this.getResourceEntriesForMcp().find(item => item.resource.uri === uri)
+      ?? this.getResourceTemplateEntriesForMcp().find(item => uriTemplateMatches(item.resourceTemplate.uriTemplate, uri));
     if (!entry) throw new RpcError(-32602, `Resource is not listed: ${uri}`);
     const { server } = entry;
     if (server.protocol === 'stdio') return this.downstream.readResource(server, uri);
