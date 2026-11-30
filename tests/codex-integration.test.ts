@@ -1,4 +1,6 @@
+import { mcpHeaders } from '../src/server/mcpCredentials';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -101,6 +103,10 @@ test('Codex stdio-proxy + single daemon + real downstream MCP server end-to-end'
   const prevToolboxHome = process.env.TOOLBOX_HOME;
   const prevDataFile = process.env.TOOLBOX_DATA_FILE;
   const prevLockFile = process.env.TOOLBOX_LOCK_FILE;
+  const prevToken = process.env.TOOLBOX_MCP_TOKEN;
+  const prevDemo = process.env.TOOLBOX_DEMO_DATA;
+  process.env.TOOLBOX_MCP_TOKEN = crypto.randomUUID();
+  process.env.TOOLBOX_DEMO_DATA = 'off';
   process.env.TOOLBOX_HOME = tmpToolboxHome;
   process.env.TOOLBOX_DATA_FILE = path.join(tmpToolboxHome, 'gateway-state.json');
   process.env.TOOLBOX_LOCK_FILE = path.join(tmpToolboxHome, 'toolbox.lock.json');
@@ -248,7 +254,7 @@ rl.on('line', (line) => {
     assert.ok(!blockedResult || blockedResult.isError, 'destructive tool must not return a successful result');
 
     // 5. Add real downstream echo MCP server, sync its tools, and invoke via toolbox__call_tool with redaction!
-    const addRes = await fetch(`${daemon.baseUrl}/api/v1/servers`, {
+    const addRes = await authenticatedFetch(`${daemon.baseUrl}/api/v1/servers`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -261,7 +267,7 @@ rl.on('line', (line) => {
     });
     assert.equal(addRes.ok, true);
 
-    const pingRes = await fetch(`${daemon.baseUrl}/api/v1/servers/echo-test/ping`, { method: 'POST' });
+    const pingRes = await authenticatedFetch(`${daemon.baseUrl}/api/v1/servers/echo-test/ping`, { method: 'POST' });
     const pingJson = (await pingRes.json()) as { syncOk: boolean; discoveredCount: number };
     assert.equal(pingJson.syncOk, true);
     assert.equal(pingJson.discoveredCount, 1);
@@ -304,6 +310,10 @@ rl.on('line', (line) => {
         // ignore cleanup
       }
     }
+    if (prevToken === undefined) delete process.env.TOOLBOX_MCP_TOKEN;
+    else process.env.TOOLBOX_MCP_TOKEN = prevToken;
+    if (prevDemo === undefined) delete process.env.TOOLBOX_DEMO_DATA;
+    else process.env.TOOLBOX_DEMO_DATA = prevDemo;
     if (prevToolboxHome === undefined) delete process.env.TOOLBOX_HOME;
     else process.env.TOOLBOX_HOME = prevToolboxHome;
     if (prevDataFile === undefined) delete process.env.TOOLBOX_DATA_FILE;
@@ -391,3 +401,12 @@ test('Multi-platform Codex adapter supports windows, windows-wsl, linux, and mac
     else process.env.CODEX_HOME = prevCodexHome;
   }
 });
+
+// Keep real HTTP requests; management calls share the test gateway's local token.
+function authenticatedFetch(input: string | URL | Request, options?: RequestInit): Promise<Response> {
+  const url = new URL(input instanceof Request ? input.url : String(input));
+  if (!url.pathname.startsWith('/api/v1/')) return fetch(input, options);
+  const headers = new Headers(options?.headers);
+  for (const [name, value] of Object.entries(mcpHeaders())) headers.set(name, value);
+  return fetch(input, { ...options, headers });
+}

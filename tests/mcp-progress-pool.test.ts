@@ -62,7 +62,7 @@ async function gateway(extraEnv: Record<string, string> = {}) {
     child.stdout?.on('data', b => { logs += String(b); });
     child.stderr?.on('data', b => { logs += String(b); });
     for (let i = 0; i < 100; i++) {
-      try { if ((await fetch(`${url}/api/v1/state`)).ok) return child; } catch {}
+      try { if ((await authenticatedFetch(`${url}/api/v1/state`)).ok) return child; } catch {}
       if (child.exitCode !== null) throw new Error('Gateway exited before readiness');
       await delay(30);
     }
@@ -70,7 +70,7 @@ async function gateway(extraEnv: Record<string, string> = {}) {
   }
   const child = await start();
   const rpc = async (body: unknown, host = 'Codex CLI', route = '/api/mcp/messages') => {
-    const response = await fetch(`${url}${route}`, { method: 'POST', headers: { ...auth, 'content-type': 'application/json', 'x-toolbox-host': host }, body: JSON.stringify(body) });
+    const response = await authenticatedFetch(`${url}${route}`, { method: 'POST', headers: { ...auth, 'content-type': 'application/json', 'x-toolbox-host': host }, body: JSON.stringify(body) });
     return { status: response.status, text: await response.text(), headers: response.headers };
   };
   return { dir, child, start, url, rpc, logs: () => logs };
@@ -110,18 +110,18 @@ networkTest('HTTP and SSE downstream progress is delivered live before the downs
     for (const protocol of ['http', 'sse']) {
       downstreamFinished = false;
       allowResult = undefined;
-      const added = await fetch(`${g.url}/api/v1/servers`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name: protocol, protocol, commandOrUrl: `http://127.0.0.1:${(fixture.address() as net.AddressInfo).port}/mcp`, allowPrivateNetwork: true, defaultMode: 'pinned', connectOnStart: true }) });
+      const added = await authenticatedFetch(`${g.url}/api/v1/servers`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name: protocol, protocol, commandOrUrl: `http://127.0.0.1:${(fixture.address() as net.AddressInfo).port}/mcp`, allowPrivateNetwork: true, defaultMode: 'pinned', connectOnStart: true }) });
       expect(added.ok).toBe(true);
       // HTTP services are discovered through the existing public list seam.
       // Creating one does not perform the stdio-only connect-on-start refresh.
       const listed = await g.rpc({ jsonrpc: '2.0', id: 'list', method: 'tools/list' });
       expect(JSON.parse(listed.text).result.tools.some((tool: any) => tool.name === `${protocol}__work`)).toBe(true);
       for (let i = 0; i < 100; i++) {
-        const state = await (await fetch(`${g.url}/api/v1/state`)).json();
+        const state = await (await authenticatedFetch(`${g.url}/api/v1/state`)).json();
         if (state.data.servers.some((s: any) => s.id === protocol && s.state === 'ok')) break;
         await delay(30);
       }
-      const responsePromise = fetch(`${g.url}/api/mcp`, { method: 'POST', headers: { ...auth, 'content-type': 'application/json', Accept: 'application/json, text/event-stream' }, body: JSON.stringify({ jsonrpc: '2.0', id: 'work', method: 'tools/call', params: { name: `${protocol}__work`, arguments: {}, _meta: { progressToken: 'host-http' } } }) });
+      const responsePromise = authenticatedFetch(`${g.url}/api/mcp`, { method: 'POST', headers: { ...auth, 'content-type': 'application/json', Accept: 'application/json, text/event-stream' }, body: JSON.stringify({ jsonrpc: '2.0', id: 'work', method: 'tools/call', params: { name: `${protocol}__work`, arguments: {}, _meta: { progressToken: 'host-http' } } }) });
       const response = await Promise.race([responsePromise, delay(3000).then(() => { throw new Error('Progress was buffered behind the final result'); })]);
       expect(response.headers.get('content-type')?.includes('text/event-stream')).toBe(true);
       const reader = response.body!.getReader();
@@ -147,3 +147,12 @@ networkTest('HTTP and SSE downstream progress is delivered live before the downs
     await new Promise<void>(resolve => fixture.close(() => resolve()));
   }
 });
+
+// Keep real HTTP requests; management calls share the test gateway's local token.
+function authenticatedFetch(input: string | URL | Request, options?: RequestInit): Promise<Response> {
+  const url = new URL(input instanceof Request ? input.url : String(input));
+  if (!url.pathname.startsWith('/api/v1/')) return fetch(input, options);
+  const headers = new Headers(options?.headers);
+  for (const [name, value] of Object.entries(auth)) headers.set(name, value);
+  return fetch(input, { ...options, headers });
+}

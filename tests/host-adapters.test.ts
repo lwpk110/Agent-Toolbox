@@ -248,7 +248,7 @@ async function startGateway(home: string, port: number, url: string) {
   gateway.stderr?.on('data', chunk => { logs += String(chunk); });
   for (let attempt = 0; attempt < 120; attempt++) {
     try {
-      if ((await fetch(`${url}/api/v1/state`)).ok) return { env, logs: () => logs };
+      if ((await authenticatedFetch(`${url}/api/v1/state`)).ok) return { env, logs: () => logs };
     } catch {}
     if (gateway.exitCode !== null) break;
     await delay(50);
@@ -257,7 +257,7 @@ async function startGateway(home: string, port: number, url: string) {
 }
 
 async function hideDemo(url: string) {
-  const visibility = await fetch(`${url}/api/v1/settings/visibility`, {
+  const visibility = await authenticatedFetch(`${url}/api/v1/settings/visibility`, {
     method: 'PUT', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ showDemo: false, showFixtures: true }),
   });
@@ -265,7 +265,7 @@ async function hideDemo(url: string) {
 }
 
 async function rpc(url: string, id: string, method: string, params?: Record<string, unknown>, headers: Record<string, string> = auth) {
-  const response = await fetch(url, {
+  const response = await authenticatedFetch(url, {
     method: 'POST',
     headers: { 'content-type': 'application/json', ...headers },
     body: JSON.stringify({ jsonrpc: '2.0', id, method, ...(params ? { params } : {}) }),
@@ -274,7 +274,7 @@ async function rpc(url: string, id: string, method: string, params?: Record<stri
 }
 
 async function auditHas(gatewayUrl: string, requestId: string, host: string) {
-  const state: any = await (await fetch(`${gatewayUrl}/api/v1/state`)).json();
+  const state: any = await (await authenticatedFetch(`${gatewayUrl}/api/v1/state`)).json();
   expect(state.data.visibility.showDemo).toBe(false);
   expect(state.data.auditLogs.some((event: any) => event.requestPayload?.id === requestId && event.host === host)).toBe(true);
   return state;
@@ -339,7 +339,7 @@ networkTest('Claude Code SSE config lists and calls through the written endpoint
   const config = JSON.parse(fs.readFileSync(path.join(home, '.claude.json'), 'utf8'));
   expect(config.mcpServers['agent-toolbox'].type).toBe('sse');
   const sseUrl = config.mcpServers['agent-toolbox'].url as string;
-  const stream = await fetch(sseUrl, { headers: { ...config.mcpServers['agent-toolbox'].headers, Accept: 'text/event-stream' } });
+  const stream = await authenticatedFetch(sseUrl, { headers: { ...config.mcpServers['agent-toolbox'].headers, Accept: 'text/event-stream' } });
   expect(stream.ok).toBe(true);
   stream.body?.cancel();
   const messages = new URL('/api/mcp/messages?host=claude-code', url).toString();
@@ -428,12 +428,12 @@ networkTest('console snippets match the official install output for the three ho
   const port = await allocatePort();
   const url = `http://127.0.0.1:${port}`;
   await startGateway(home, port, url);
-  const visibility = await fetch(`${url}/api/v1/settings/visibility`, {
+  const visibility = await authenticatedFetch(`${url}/api/v1/settings/visibility`, {
     method: 'PUT', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ showDemo: true, showFixtures: true }),
   });
   expect(visibility.ok).toBe(true);
-  const state: any = await (await fetch(`${url}/api/v1/state`)).json();
+  const state: any = await (await authenticatedFetch(`${url}/api/v1/state`)).json();
   const snippet = (id: string) => state.data.hosts.find((host: any) => host.id === id).configSnippet as string;
   for (const id of ['claude', 'antigravity', 'opencode', 'codex']) expect(snippet(id).includes(auth.Authorization)).toBe(true);
   expect(snippet('claude')).toContain('agent-toolbox install --host claude');
@@ -496,7 +496,7 @@ networkTest('Claude HTTP and Codex HTTP written credentials call a real downstre
     }
     // Supply only the written headers; no fallback authentication.
     const request = async (method: string, params?: unknown) => {
-      const response = await fetch(endpoint, { method: 'POST', headers: { ...headers, 'content-type': 'application/json' },
+      const response = await authenticatedFetch(endpoint, { method: 'POST', headers: { ...headers, 'content-type': 'application/json' },
         body: JSON.stringify({ jsonrpc: '2.0', id: method, method, params }) });
       expect(response.ok).toBe(true);
       return await response.json() as any;
@@ -528,3 +528,12 @@ test('generated remote credential persists privately outside state and lock file
     if (fs.existsSync(path.join(home, file))) expect(fs.readFileSync(path.join(home, file), 'utf8').includes(secret)).toBe(false);
   }
 });
+
+// Keep real HTTP requests; management calls share the test gateway's local token.
+function authenticatedFetch(input: string | URL | Request, options?: RequestInit): Promise<Response> {
+  const url = new URL(input instanceof Request ? input.url : String(input));
+  if (!url.pathname.startsWith('/api/v1/')) return fetch(input, options);
+  const headers = new Headers(options?.headers);
+  for (const [name, value] of Object.entries(auth)) headers.set(name, value);
+  return fetch(input, { ...options, headers });
+}

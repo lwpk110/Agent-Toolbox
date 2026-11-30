@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { spawn } from 'node:child_process';
 import { mcpHeaders, mcpToken } from './server/mcpCredentials';
 import path from 'path';
 import readline from 'readline';
@@ -213,6 +214,25 @@ async function main() {
     return;
   }
 
+  if (command === 'console') {
+    const baseUrl = process.env.TOOLBOX_GATEWAY_URL
+      ? gatewayUrlFromPort(port)
+      : (await ensureDaemonRunning({ port, workspaceRoot: WORKSPACE_ROOT })).baseUrl;
+    const response = await fetch(`${baseUrl}/api/v1/console/session`, { method: 'POST', headers: mcpHeaders() });
+    if (!response.ok) throw new Error(`Console login failed (HTTP ${response.status})`);
+    const { data } = await response.json() as { data: { loginPath: string } };
+    const url = `${baseUrl}${data.loginPath}`;
+    console.log(url);
+    if (hasFlag(rest, '--open')) {
+      const command = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'cmd' : 'xdg-open';
+      const args = process.platform === 'win32' ? ['/c', 'start', '', url] : [url];
+      const browser = spawn(command, args, { stdio: 'ignore' });
+      browser.on('error', () => console.error('无法打开浏览器，请手动打开上面的登录链接。'));
+      browser.on('exit', code => { if (code) console.error('无法打开浏览器，请手动打开上面的登录链接。'); });
+    }
+    return;
+  }
+
   if (command === 'install') {
     const host = (getFlagValue(rest, '--host') || 'codex').toLowerCase();
     const transport = parseInstallTransport(host, getFlagValue(rest, '--transport'));
@@ -355,14 +375,16 @@ async function main() {
       console.error(`Host "${host}" import is not wired yet. Currently supported: codex.`);
       process.exit(1);
     }
-    const { baseUrl } = await ensureDaemonRunning({ port, workspaceRoot: WORKSPACE_ROOT });
+    const baseUrl = process.env.TOOLBOX_GATEWAY_URL
+      ? gatewayUrlFromPort(port)
+      : (await ensureDaemonRunning({ port, workspaceRoot: WORKSPACE_ROOT })).baseUrl;
     const res = await fetch(`${baseUrl}/api/v1/hosts/codex/import-servers`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { ...mcpHeaders(), 'Content-Type': 'application/json' },
       body: JSON.stringify({ targetPlatform, wslDistro }),
     });
     const json = await res.json();
-    console.log(JSON.stringify(json, null, 2));
+    console.log(JSON.stringify(json, null, 2).replaceAll(mcpToken(), '<local MCP token>'));
     return;
   }
 
@@ -413,6 +435,7 @@ Usage:
   tsx src/cli.ts serve --stdio [--host codex] [--port 3000]
   tsx src/cli.ts install --host antigravity|claude|opencode|codex [--transport stdio|http|sse]
   tsx src/cli.ts uninstall --host antigravity|claude|opencode|codex
+  tsx src/cli.ts console [--port 3000] [--open]
   tsx src/cli.ts import --host codex
   tsx src/cli.ts status`);
 }

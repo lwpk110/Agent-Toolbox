@@ -62,7 +62,7 @@ async function gateway(extraEnv: Record<string, string> = {}) {
     child.stdout?.on('data', b => { logs += String(b); });
     child.stderr?.on('data', b => { logs += String(b); });
     for (let i = 0; i < 100; i++) {
-      try { if ((await fetch(`${url}/api/v1/state`)).ok) return child; } catch {}
+      try { if ((await authenticatedFetch(`${url}/api/v1/state`)).ok) return child; } catch {}
       if (child.exitCode !== null) throw new Error('Gateway exited before readiness');
       await delay(30);
     }
@@ -70,7 +70,7 @@ async function gateway(extraEnv: Record<string, string> = {}) {
   }
   const child = await start();
   const rpc = async (body: unknown, host = 'Codex CLI', route = '/api/mcp/messages') => {
-    const response = await fetch(`${url}${route}`, { method: 'POST', headers: { ...auth, 'content-type': 'application/json', 'x-toolbox-host': host }, body: JSON.stringify(body) });
+    const response = await authenticatedFetch(`${url}${route}`, { method: 'POST', headers: { ...auth, 'content-type': 'application/json', 'x-toolbox-host': host }, body: JSON.stringify(body) });
     return { status: response.status, text: await response.text(), headers: response.headers };
   };
   return { dir, child, start, url, rpc, logs: () => logs };
@@ -79,7 +79,7 @@ async function gateway(extraEnv: Record<string, string> = {}) {
 type Gateway = Awaited<ReturnType<typeof gateway>>;
 const initialize = { jsonrpc: '2.0', id: 'init', method: 'initialize', params: { protocolVersion: '2025-06-18', clientInfo: { name: 'same-host' } } };
 async function rest(g: Gateway, route: string, method = 'GET', body?: unknown) {
-  return fetch(`${g.url}/api/v1/${route}`, { method, headers: { 'content-type': 'application/json' }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+  return authenticatedFetch(`${g.url}/api/v1/${route}`, { method, headers: { 'content-type': 'application/json' }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
 }
 async function setup(extra: Record<string, string> = {}) {
   const g = await gateway(extra);
@@ -91,7 +91,7 @@ async function setup(extra: Record<string, string> = {}) {
   return g;
 }
 async function session(g: Gateway) {
-  const response = await fetch(`${g.url}/api/mcp`, { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify(initialize) });
+  const response = await authenticatedFetch(`${g.url}/api/mcp`, { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify(initialize) });
   const body = await response.json();
   expect(body.result.capabilities).toEqual({ tools: { listChanged: true }, resources: {}, prompts: {}, completions: {} });
   const id = response.headers.get('mcp-session-id');
@@ -104,7 +104,7 @@ function call(id: string, progressToken?: unknown, mode = 'progress', name = 'al
 const progressOf = (messages: any[]) => messages.filter(m => m.method === 'notifications/progress');
 const echoed = (response: any) => JSON.parse(JSON.parse(response.result.content[0].text).content[0].text);
 async function post(g: Gateway, sid: string, body: unknown, route = '/api/mcp') {
-  return fetch(`${g.url}${route}`, { method: 'POST', headers: { ...auth, 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'mcp-session-id': sid }, body: JSON.stringify(body) });
+  return authenticatedFetch(`${g.url}${route}`, { method: 'POST', headers: { ...auth, 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'mcp-session-id': sid }, body: JSON.stringify(body) });
 }
 async function stream(response: Response, messages: any[] = []) {
   const reader = response.body!.getReader();
@@ -127,7 +127,7 @@ async function stream(response: Response, messages: any[] = []) {
   return { messages, done, close: () => reader.cancel() };
 }
 async function getStream(g: Gateway, sid?: string, route = '/api/mcp/sse') {
-  return stream(await fetch(`${g.url}${route}`, { headers: { ...auth, ...(sid ? { 'Mcp-Session-Id': sid } : {}) } }));
+  return stream(await authenticatedFetch(`${g.url}${route}`, { headers: { ...auth, ...(sid ? { 'Mcp-Session-Id': sid } : {}) } }));
 }
 async function completed(response: Response) {
   if (!response.headers.get('content-type')?.includes('text/event-stream')) return { messages: [await response.json()], sse: false };
@@ -351,3 +351,12 @@ networkTest('stdio legal-token tools/call waits beyond the old ten-second POST t
   expect(echoed(response).receivedToken !== 'long-token').toBe(true);
   expect(progressOf(client.messages).length).toBe(0);
 });
+
+// Keep real HTTP requests; management calls share the test gateway's local token.
+function authenticatedFetch(input: string | URL | Request, options?: RequestInit): Promise<Response> {
+  const url = new URL(input instanceof Request ? input.url : String(input));
+  if (!url.pathname.startsWith('/api/v1/')) return fetch(input, options);
+  const headers = new Headers(options?.headers);
+  for (const [name, value] of Object.entries(auth)) headers.set(name, value);
+  return fetch(input, { ...options, headers });
+}

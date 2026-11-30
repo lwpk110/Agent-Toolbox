@@ -62,7 +62,7 @@ async function gateway(extraEnv: Record<string, string> = {}) {
     child.stdout?.on('data', b => { logs += String(b); });
     child.stderr?.on('data', b => { logs += String(b); });
     for (let i = 0; i < 100; i++) {
-      try { if ((await fetch(`${url}/api/v1/state`)).ok) return child; } catch {}
+      try { if ((await authenticatedFetch(`${url}/api/v1/state`)).ok) return child; } catch {}
       if (child.exitCode !== null) throw new Error('Gateway exited before readiness');
       await delay(30);
     }
@@ -70,7 +70,7 @@ async function gateway(extraEnv: Record<string, string> = {}) {
   }
   const child = await start();
   const rpc = async (body: unknown, host = 'Codex CLI', route = '/api/mcp/messages') => {
-    const response = await fetch(`${url}${route}`, { method: 'POST', headers: { ...auth, 'content-type': 'application/json', 'x-toolbox-host': host }, body: JSON.stringify(body) });
+    const response = await authenticatedFetch(`${url}${route}`, { method: 'POST', headers: { ...auth, 'content-type': 'application/json', 'x-toolbox-host': host }, body: JSON.stringify(body) });
     return { status: response.status, text: await response.text(), headers: response.headers };
   };
   return { dir, child, start, url, rpc, logs: () => logs };
@@ -96,9 +96,9 @@ networkTest('initialize exposes the unchanged default and unchanged capabilities
     expect(result.instructions === DEFAULT).toBe(true);
     expect(result.capabilities).toEqual({ tools: { listChanged: true }, resources: {}, prompts: {}, completions: {} });
   }
-  const setting = await (await fetch(`${g.url}/api/v1/settings/mcp-instructions`)).json();
+  const setting = await (await authenticatedFetch(`${g.url}/api/v1/settings/mcp-instructions`)).json();
   expect(setting.data.instructions === null).toBe(true);
-  const snapshot = await (await fetch(`${g.url}/api/v1/state`)).json();
+  const snapshot = await (await authenticatedFetch(`${g.url}/api/v1/state`)).json();
   expect(snapshot.data.mcpGatewayInstructions === null).toBe(true);
   expect(snapshot.data.visibility.showDemo).toBe(false);
 });
@@ -109,7 +109,7 @@ const BETA = 'beta-visible-instructions';
 const GAMMA = 'gamma-should-not-appear';
 const expected = (prefix = DEFAULT, gamma = true) => [prefix, ALPHA, BETA, ...(gamma ? [GAMMA] : [])].filter(s => s.length > 0).join('\n\n');
 async function rest(g: Gateway, route: string, method = 'GET', body?: unknown) {
-  const response = await fetch(`${g.url}/api/v1/${route}`, { method, headers: { 'content-type': 'application/json' }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+  const response = await authenticatedFetch(`${g.url}/api/v1/${route}`, { method, headers: { 'content-type': 'application/json' }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
   return { status: response.status, body: await response.json() };
 }
 async function add(g: Gateway, name: string, variant?: string, connectOnStart = true) {
@@ -281,3 +281,12 @@ networkTest('in-flight downstream handshake never blocks host initialize (10)', 
   expect((await pending).status).toBe(200);
   expect((await init(g)).instructions === expected()).toBe(true);
 });
+
+// Keep real HTTP requests; management calls share the test gateway's local token.
+function authenticatedFetch(input: string | URL | Request, options?: RequestInit): Promise<Response> {
+  const url = new URL(input instanceof Request ? input.url : String(input));
+  if (!url.pathname.startsWith('/api/v1/')) return fetch(input, options);
+  const headers = new Headers(options?.headers);
+  for (const [name, value] of Object.entries(auth)) headers.set(name, value);
+  return fetch(input, { ...options, headers });
+}

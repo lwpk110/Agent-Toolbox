@@ -75,6 +75,80 @@ app.use(['/api/mcp', '/api/mcp/messages', '/api/mcp/sse'], (req, res, next) => {
   next();
 });
 
+const consoleCodes = new Map<string, number>();
+const consoleSessions = new Set<string>();
+const consoleCookieName = `agent_toolbox_console_${PORT}`;
+// Console checks precede body parsing and every management route.
+function consoleLocalRequest(req: express.Request): boolean {
+  try {
+    const host = req.get('host') || '';
+    const authority = new URL(`http://${host}`);
+    if (!host || !isLoopback(authority.hostname) || authority.username || authority.password || authority.pathname !== '/' || authority.search || authority.hash) return false;
+    const origin = req.get('origin');
+    if (origin !== undefined) {
+      const parsed = new URL(origin);
+      if (!['http:', 'https:'].includes(parsed.protocol) || !isLoopback(parsed.hostname) || parsed.origin !== origin) return false;
+    }
+    return true;
+  } catch { return false; }
+}
+function consoleBearer(req: express.Request): boolean {
+  // Hash to equal-length buffers so malformed lengths cannot throw or leak comparison timing.
+  const digest = (value: string) => crypto.createHash('sha256').update(value).digest();
+  return crypto.timingSafeEqual(digest(req.get('authorization') || ''), digest(`Bearer ${MCP_TOKEN}`));
+}
+app.use('/api/v1', (req, res, next) => {
+  if (!consoleLocalRequest(req)) {
+    sendErr(res, 403, 'CONSOLE_ORIGIN_FORBIDDEN', 'Console requires a local Host and Origin');
+    return;
+  }
+  if (ALLOW_UNAUTHENTICATED || consoleBearer(req)) { next(); return; }
+  const cookie = (req.get('cookie') || '').split(';').map(part => part.trim()).find(part => part.startsWith(`${consoleCookieName}=`))?.slice(consoleCookieName.length + 1);
+  if (cookie && consoleSessions.has(cookie)) {
+    const sameOrigin = req.get('origin') !== undefined
+      ? req.get('origin') === `http://${req.get('host')}`
+      : req.get('sec-fetch-site') === 'same-origin';
+    if (!sameOrigin) {
+      sendErr(res, 403, 'CONSOLE_ORIGIN_FORBIDDEN', 'Console session requires same-origin requests');
+      return;
+    }
+    next(); return;
+  }
+  sendErr(res, 401, 'CONSOLE_AUTH_REQUIRED', 'Console authentication required');
+});
+app.post('/api/v1/console/session', (req, res) => {
+  // Even the development bypass and existing sessions cannot mint login codes.
+  if (!consoleBearer(req)) {
+    sendErr(res, 401, 'CONSOLE_AUTH_REQUIRED', 'Console authentication required');
+    return;
+  }
+  const now = Date.now();
+  for (const [code, expiry] of consoleCodes) if (expiry <= now) consoleCodes.delete(code);
+  const code = crypto.randomBytes(32).toString('hex');
+  const expiresAt = now + 60_000;
+  consoleCodes.set(code, expiresAt);
+  sendOk(res, { code, loginPath: `/console/login?code=${code}`, expiresAt: new Date(expiresAt).toISOString() });
+});
+app.get('/console/login', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  if (!consoleLocalRequest(req)) {
+    sendErr(res, 403, 'CONSOLE_ORIGIN_FORBIDDEN', 'Console requires a local Host and Origin');
+    return;
+  }
+  const code = typeof req.query.code === 'string' ? req.query.code : '';
+  const expiry = consoleCodes.get(code);
+  consoleCodes.delete(code);
+  if (!expiry || expiry <= Date.now()) {
+    sendErr(res, 401, 'CONSOLE_AUTH_REQUIRED', 'Invalid or expired console login');
+    return;
+  }
+  const session = crypto.randomBytes(32).toString('hex');
+  consoleSessions.add(session);
+  res.setHeader('Set-Cookie', `${consoleCookieName}=${session}; HttpOnly; SameSite=Strict; Path=/`);
+  res.redirect(303, '/');
+});
+
 app.use(express.json({ limit: '4mb', strict: false }));
 app.use((error: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
   if ((req.path === '/api/mcp/messages' || req.path === '/api/mcp' || req.path === '/api/mcp/sse') && error instanceof SyntaxError) {

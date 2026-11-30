@@ -17,9 +17,14 @@ async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     headers: { 'Content-Type': 'application/json', ...(options?.headers || {}) },
     ...options,
+    credentials: 'same-origin',
   });
   const body = await res.json().catch(() => ({}));
   if (!res.ok) {
+    if (res.status === 401 && body?.error?.code === 'CONSOLE_AUTH_REQUIRED') {
+      window.dispatchEvent(new Event('console-auth-required'));
+      throw new Error('需要在终端运行 agent-toolbox console 打开登录链接。');
+    }
     const msg =
       (body as { error?: { message?: string } | string })?.error &&
       typeof (body as { error?: unknown }).error === 'object'
