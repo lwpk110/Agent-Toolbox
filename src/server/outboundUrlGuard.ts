@@ -2,6 +2,7 @@ import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import http from 'node:http';
 import https from 'node:https';
+import { Readable } from 'node:stream';
 
 export interface OutboundPolicy { allowPrivateNetwork?: boolean }
 const denied = () => new Error('Outbound URL rejected: metadata, link-local, unsafe address or protocol, or private network without explicit allow.');
@@ -67,7 +68,7 @@ export async function validateOutboundUrl(input: string, policy: OutboundPolicy 
 
 // A checked DNS result is also the socket destination. Node's native clients do
 // not consult HTTP_PROXY/HTTPS_PROXY, so a proxy cannot conceal the destination.
-export async function guardedFetch(input: string | URL, init: RequestInit = {}, policy: OutboundPolicy = {}): Promise<Response> {
+export async function guardedFetch(input: string | URL, init: RequestInit = {}, policy: OutboundPolicy = {}, streamResponse = false): Promise<Response> {
   const initial = await validateOutboundUrl(String(input), policy);
   const privateOrigin = initial.addresses.every(item => addressKind(item.address) === 'private') ? initial.url.origin : undefined;
   let target = initial.url;
@@ -89,6 +90,10 @@ export async function guardedFetch(input: string | URL, init: RequestInit = {}, 
       }, incoming => {
         const responseHeaders = new Headers();
         for (const [key, value] of Object.entries(incoming.headers)) if (value !== undefined) responseHeaders.set(key, Array.isArray(value) ? value.join(', ') : value);
+        if (streamResponse) {
+          resolve(new Response([204, 205, 304].includes(incoming.statusCode || 200) ? null : Readable.toWeb(incoming) as ReadableStream<Uint8Array>, { status: incoming.statusCode || 200, headers: responseHeaders }));
+          return;
+        }
         const chunks: Buffer[] = [];
         incoming.on('data', chunk => chunks.push(Buffer.from(chunk)));
         incoming.on('error', reject);
@@ -99,6 +104,7 @@ export async function guardedFetch(input: string | URL, init: RequestInit = {}, 
       request.end();
     });
     if (![301, 302, 303, 307, 308].includes(response.status) || !response.headers.has('location')) return response;
+    await response.body?.cancel();
     const next = new URL(response.headers.get('location')!, target);
     if (next.origin !== target.origin) { headers.delete('authorization'); headers.delete('cookie'); headers.delete('mcp-session-id'); }
     if (response.status === 303 || ([301, 302].includes(response.status) && method.toUpperCase() === 'POST')) { method = 'GET'; body = undefined; headers.delete('content-type'); headers.delete('content-length'); }
