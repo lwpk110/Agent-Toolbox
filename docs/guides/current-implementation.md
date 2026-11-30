@@ -40,6 +40,8 @@ Agent-Toolbox 由一个 Express 进程提供 React 控制台、REST API、服务
 | `GET /api/docs`、`GET /api/docs/:slug`、`GET /raw/:slug` | 读取自动发现的文档索引、详情和 Markdown 原文 |
 | `GET /prototype/` | 预览静态交互原型，兼容旧路径 `/protype/` |
 
+`/api/v1/*` 的所有方法默认需要与 MCP 共用的本机 Bearer 令牌或控制台会话，且校验本机 Host / Origin。运行 `agent-toolbox console [--port N] [--open]` 获取 60 秒内单次有效的登录链接；兑换后设置带端口名称的 HttpOnly、SameSite=Strict 会话 Cookie，只有同源请求可用。令牌不进入链接、Cookie 或日志；重启后需重新登录。脚本使用 `Authorization: Bearer <token>`。`--allow-unauthenticated` 仅跳过凭据，仍校验本机来源并限制回环绑定。`/health`、文档和 SPA 首页仍可公开读取，首页不签发会话。
+
 REST 管理接口通常返回 `{ ok, data, meta }`。具体参数和状态码以 `server.ts` 的路由为准。预期的宿主传输、类型和错误码见 [API 与 MCP 协议设计](../reference/api-mcp-spec.md)。
 
 ## 维护文档

@@ -86,7 +86,7 @@ async function startGateway(options: { baseUrl?: string; allowPrivate?: boolean;
   await new Promise<void>((resolve) => remote.listen(remotePort, '127.0.0.1', resolve));
   const url = `http://127.0.0.1:${port}`;
   const child = spawn('node', ['--import', 'tsx/esm', 'server.ts', '--production'], {
-    env: { ...process.env, PORT: String(port), TOOLBOX_DATA_FILE: path.join(directory, 'state.json'), TOOLBOX_LOCK_FILE: path.join(directory, 'toolbox.lock.json'), TOOLBOX_DEMO_DATA: 'off', TOOLBOX_MCP_TOKEN: crypto.randomUUID(), TOOLBOX_GITHUB_API_URL: options.baseUrl || `http://127.0.0.1:${remotePort}`, TOOLBOX_GITHUB_ALLOW_PRIVATE: options.allowPrivate === false ? 'false' : 'true' },
+    env: { ...process.env, PORT: String(port), TOOLBOX_DATA_FILE: path.join(directory, 'state.json'), TOOLBOX_LOCK_FILE: path.join(directory, 'toolbox.lock.json'), TOOLBOX_DEMO_DATA: 'off', TOOLBOX_MCP_TOKEN: token, TOOLBOX_GITHUB_API_URL: options.baseUrl || `http://127.0.0.1:${remotePort}`, TOOLBOX_GITHUB_ALLOW_PRIVATE: options.allowPrivate === false ? 'false' : 'true' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   children.push(child);
@@ -95,7 +95,7 @@ async function startGateway(options: { baseUrl?: string; allowPrivate?: boolean;
   child.stderr?.on('data', (chunk) => { logs += String(chunk); });
   for (let attempt = 0; attempt < 120; attempt++) {
     try {
-      if ((await fetch(`${url}/api/v1/state`)).ok) break;
+      if ((await authenticatedFetch(`${url}/api/v1/state`)).ok) break;
     } catch { /* Wait for the gateway to listen. */ }
     if (child.exitCode !== null) throw new Error(`Gateway exited: ${logs}`);
     await new Promise((resolve) => setTimeout(resolve, 30));
@@ -125,9 +125,9 @@ afterEach(async () => {
 
 networkTest('preflight with demo data hidden only includes visible vault entries', async () => {
   const gateway = await startGateway();
-  const visibility = await fetch(`${gateway.url}/api/v1/settings/visibility`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ showDemo: false }) });
+  const visibility = await authenticatedFetch(`${gateway.url}/api/v1/settings/visibility`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ showDemo: false }) });
   expect(visibility.ok).toBe(true);
-  const preflightResponse = await fetch(`${gateway.url}/api/v1/sync/preflight`);
+  const preflightResponse = await authenticatedFetch(`${gateway.url}/api/v1/sync/preflight`);
   const preflight = await preflightResponse.json() as any;
   expect(preflight.data.ready).toBe(true);
   expect(preflight.data.manifestJson).not.toContain('GITHUB_PERSONAL_TOKEN');
@@ -136,7 +136,7 @@ networkTest('preflight with demo data hidden only includes visible vault entries
 networkTest('preflight blocks a missing visible Vault reference before any remote content is written', async () => {
   const gateway = await startGateway();
   const request = async (route: string, method: string, body: unknown) => {
-    const response = await fetch(`${gateway.url}${route}`, { method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    const response = await authenticatedFetch(`${gateway.url}${route}`, { method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
     return { response, body: await response.json() as any };
   };
   await request('/api/v1/settings/visibility', 'PUT', { showDemo: false });
@@ -144,7 +144,7 @@ networkTest('preflight blocks a missing visible Vault reference before any remot
     name: 'required-sync-vault', protocol: 'http', allowPrivateNetwork: true, commandOrUrl: 'http://127.0.0.1:1',
     env: { API_TOKEN: 'vault://REQUIRED_SYNC_TOKEN' }, secretRef: 'vault://REQUIRED_SYNC_TOKEN', connectOnStart: false,
   });
-  const preflight = await fetch(`${gateway.url}/api/v1/sync/preflight`).then(response => response.json()) as any;
+  const preflight = await authenticatedFetch(`${gateway.url}/api/v1/sync/preflight`).then(response => response.json()) as any;
   expect(preflight.data.ready).toBe(false);
   const pushed = await request('/api/v1/sync/push', 'POST', {});
   expect(pushed.response.status).toBe(409);
@@ -156,7 +156,7 @@ networkTest('preflight blocks a missing visible Vault reference before any remot
 networkTest('push publishes manifest and sync lock and pull applies the remote JSON view', async () => {
   const gateway = await startGateway();
   const request = async (route: string, method: string, body: unknown) => {
-    const response = await fetch(`${gateway.url}${route}`, { method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    const response = await authenticatedFetch(`${gateway.url}${route}`, { method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
     return { response, body: await response.json() as any };
   };
   await request('/api/v1/settings/visibility', 'PUT', { showDemo: false });
@@ -185,9 +185,9 @@ networkTest('push publishes manifest and sync lock and pull applies the remote J
 networkTest('sync rejects metadata and unallowed private API bases before requesting GitHub', async () => {
   for (const options of [{ baseUrl: 'http://169.254.169.254', allowPrivate: true }, { baseUrl: 'https://metadata.google.internal', allowPrivate: true }, { baseUrl: 'https://[fd00:ec2::254]', allowPrivate: true }, { allowPrivate: false }]) {
     const gateway = await startGateway(options);
-    await fetch(`${gateway.url}/api/v1/settings/visibility`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ showDemo: false }) });
-    await fetch(`${gateway.url}/api/v1/vault/GITHUB_SYNC_PAT`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ value: crypto.randomUUID(), serviceName: 'github-sync' }) });
-    const response = await fetch(`${gateway.url}/api/v1/sync/push`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+    await authenticatedFetch(`${gateway.url}/api/v1/settings/visibility`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ showDemo: false }) });
+    await authenticatedFetch(`${gateway.url}/api/v1/vault/GITHUB_SYNC_PAT`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ value: crypto.randomUUID(), serviceName: 'github-sync' }) });
+    const response = await authenticatedFetch(`${gateway.url}/api/v1/sync/push`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
     const result = await response.json() as any;
     expect(response.status).toBe(502);
     expect(result.error.message).toContain('Outbound URL rejected');
@@ -203,11 +203,22 @@ networkTest('sync refuses a redirect from an allowed fake GitHub into another pr
   await new Promise<void>(resolve => forbidden.listen(0, '127.0.0.1', resolve));
   const forbiddenUrl = `http://127.0.0.1:${(forbidden.address() as net.AddressInfo).port}`;
   const gateway = await startGateway({ redirect: forbiddenUrl });
-  await fetch(`${gateway.url}/api/v1/vault/GITHUB_SYNC_PAT`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ value: crypto.randomUUID(), serviceName: 'github-sync' }) });
-  const response = await fetch(`${gateway.url}/api/v1/sync/pull`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+  await authenticatedFetch(`${gateway.url}/api/v1/vault/GITHUB_SYNC_PAT`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ value: crypto.randomUUID(), serviceName: 'github-sync' }) });
+  const response = await authenticatedFetch(`${gateway.url}/api/v1/sync/pull`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
   const result = await response.json() as any;
   expect(response.status).toBe(502);
   expect(result.error.message).toContain('Outbound URL rejected');
   expect(gateway.requests()).toBe(1);
   expect(forbiddenRequests).toBe(0);
 });
+
+const token = crypto.randomUUID();
+
+// Keep real HTTP requests; management calls share the test gateway's local token.
+function authenticatedFetch(input: string | URL | Request, options?: RequestInit): Promise<Response> {
+  const url = new URL(input instanceof Request ? input.url : String(input));
+  if (!url.pathname.startsWith('/api/v1/')) return fetch(input, options);
+  const headers = new Headers(options?.headers);
+  for (const [name, value] of Object.entries({ Authorization: `Bearer ${token}` })) headers.set(name, value);
+  return fetch(input, { ...options, headers });
+}

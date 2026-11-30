@@ -13,7 +13,7 @@ bun run dev
 
 | 入口 | 地址 |
 | --- | --- |
-| Web 控制台 | [http://localhost:3000/](http://localhost:3000/) |
+| Web 控制台 | 运行 `agent-toolbox console` 获取一次性登录链接（`--open` 自动打开浏览器）；同源会话自动鉴权 |
 | 交互原型 | [http://localhost:3000/prototype/](http://localhost:3000/prototype/) |
 | 健康检查 | [http://localhost:3000/health](http://localhost:3000/health) |
 

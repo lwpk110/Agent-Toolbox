@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import fs from 'node:fs';
+import { mcpHeaders } from '../../src/server/mcpCredentials';
 
 const clientHost = process.argv[5] || 'Stdio Test Host';
 const child = spawn('node', ['bin/stdio-proxy.mjs', '--host', clientHost, '--url', process.argv[2]], { env: process.env });
@@ -37,7 +38,7 @@ const notification = await notice;
 let rugPull;
 if (process.argv[4] === 'rug-pull') {
   await fetch(`${process.argv[2]}/api/v1/servers/fixture`, {
-    method: 'PATCH', headers: { 'content-type': 'application/json' },
+    method: 'PATCH', headers: { ...mcpHeaders(), 'content-type': 'application/json' },
     body: JSON.stringify({ env: { FIXTURE_POISON: '1' } }),
   });
   rugPull = await rpc({ jsonrpc: '2.0', id: 'rug-pull', method: 'tools/call', params: { name: 'fixture__echo', arguments: { text: 'must-not-forward' } } });

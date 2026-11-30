@@ -62,7 +62,7 @@ async function gateway(extraEnv: Record<string, string> = {}) {
     child.stdout?.on('data', b => { logs += String(b); });
     child.stderr?.on('data', b => { logs += String(b); });
     for (let i = 0; i < 100; i++) {
-      try { if ((await fetch(`${url}/api/v1/state`)).ok) return child; } catch {}
+      try { if ((await authenticatedFetch(`${url}/api/v1/state`)).ok) return child; } catch {}
       if (child.exitCode !== null) throw new Error(`Gateway exited: ${logs}`);
       await delay(30);
     }
@@ -70,7 +70,7 @@ async function gateway(extraEnv: Record<string, string> = {}) {
   }
   const child = await start();
   const rpc = async (body: unknown, host = 'Codex CLI', route = '/api/mcp/messages') => {
-    const response = await fetch(`${url}${route}`, { method: 'POST', headers: { ...auth, 'content-type': 'application/json', 'x-toolbox-host': host }, body: JSON.stringify(body) });
+    const response = await authenticatedFetch(`${url}${route}`, { method: 'POST', headers: { ...auth, 'content-type': 'application/json', 'x-toolbox-host': host }, body: JSON.stringify(body) });
     return { status: response.status, text: await response.text(), headers: response.headers };
   };
   return { dir, child, start, url, rpc, logs: () => logs };
@@ -134,7 +134,7 @@ function mcpbFixture() {
 
 networkTest('unauthenticated tools/list on /api/mcp is rejected', async () => {
   const g = await gateway();
-  const response = await fetch(`${g.url}/api/mcp`, {
+  const response = await authenticatedFetch(`${g.url}/api/mcp`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ jsonrpc: '2.0', id: 'unauthenticated', method: 'tools/list' }),
   });
@@ -147,14 +147,14 @@ networkTest('all MCP entries reject bad credentials and non-local browser author
     for (const headers of [ {}, { Authorization: 'Bearer wrong' },
       { ...auth, Origin: 'https://evil.example' }, { ...auth, Origin: 'null' },
       { ...auth, Origin: 'http://localhost.evil.example' }, { ...auth, Host: 'evil.example' }]) {
-      const response = await fetch(`${g.url}${route}`, { method, headers: headers as Record<string, string> });
+      const response = await authenticatedFetch(`${g.url}${route}`, { method, headers: headers as Record<string, string> });
       expect(response.status === 401 || response.status === 403).toBe(true);
     }
   }
 });
 
 async function addHitlProbe(g: Awaited<ReturnType<typeof gateway>>, marker: string) {
-  const added = await fetch(`${g.url}/api/v1/servers`, {
+  const added = await authenticatedFetch(`${g.url}/api/v1/servers`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
       name: 'hitl-probe', protocol: 'stdio', commandOrUrl: 'node',
@@ -163,7 +163,7 @@ async function addHitlProbe(g: Awaited<ReturnType<typeof gateway>>, marker: stri
     }),
   });
   expect(added.ok).toBe(true);
-  const scoped = await fetch(`${g.url}/api/v1/hosts/codex/scope`, {
+  const scoped = await authenticatedFetch(`${g.url}/api/v1/hosts/codex/scope`, {
     method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ scope: 'full' }),
   });
   expect(scoped.ok).toBe(true);
@@ -172,16 +172,16 @@ async function addHitlProbe(g: Awaited<ReturnType<typeof gateway>>, marker: stri
 networkTest('stdio registration rejects shell commands and allowed node tools work through the unified MCP entry', async () => {
   const g = await gateway({ ALLOWLIST_HOST_SECRET: 'host-secret-must-not-leak' });
   for (const [name, commandOrUrl] of [['rejected-bash', 'bash'], ['rejected-meta', 'node;touch /tmp/stdio-allowlist-marker']]) {
-    const response = await fetch(`${g.url}/api/v1/servers`, {
+    const response = await authenticatedFetch(`${g.url}/api/v1/servers`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ name, protocol: 'stdio', commandOrUrl, args: [], defaultMode: 'pinned' }),
     });
     expect(response.ok).toBe(false);
   }
-  const state: any = await (await fetch(`${g.url}/api/v1/state`)).json();
+  const state: any = await (await authenticatedFetch(`${g.url}/api/v1/state`)).json();
   expect(state.data.servers.some((server: any) => server.id === 'rejected-bash' || server.id === 'rejected-meta')).toBe(false);
 
-  const added = await fetch(`${g.url}/api/v1/servers`, {
+  const added = await authenticatedFetch(`${g.url}/api/v1/servers`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
       name: 'allowlist-fixture', protocol: 'stdio', commandOrUrl: 'node',
@@ -203,35 +203,35 @@ networkTest('stdio registration rejects shell commands and allowed node tools wo
 
 networkTest('stdio command policy covers console update, mcp.json import, and import-assistant confirmation', async () => {
   const g = await gateway();
-  const added = await fetch(`${g.url}/api/v1/servers`, {
+  const added = await authenticatedFetch(`${g.url}/api/v1/servers`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ name: 'update-probe', protocol: 'stdio', commandOrUrl: 'node', connectOnStart: false, defaultMode: 'pinned' }),
   });
   expect(added.ok).toBe(true);
-  const update = await fetch(`${g.url}/api/v1/servers/update-probe`, {
+  const update = await authenticatedFetch(`${g.url}/api/v1/servers/update-probe`, {
     method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ commandOrUrl: 'curl' }),
   });
   expect(update.ok).toBe(false);
-  const state: any = await (await fetch(`${g.url}/api/v1/state`)).json();
+  const state: any = await (await authenticatedFetch(`${g.url}/api/v1/state`)).json();
   expect(state.data.servers.find((server: any) => server.id === 'update-probe').commandOrUrl).toBe('node');
 
-  const jsonImport = await fetch(`${g.url}/api/v1/servers/import-json`, {
+  const jsonImport = await authenticatedFetch(`${g.url}/api/v1/servers/import-json`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ rawJson: JSON.stringify({ mcpServers: { badImport: { command: 'bash', args: [] } } }), defaultMode: 'pinned' }),
   });
   expect(jsonImport.ok).toBe(false);
 
-  const preview = await fetch(`${g.url}/api/v1/import-assistant/preview`, {
+  const preview = await authenticatedFetch(`${g.url}/api/v1/import-assistant/preview`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ material: JSON.stringify({ mcpServers: { importedBad: { command: 'bash', trustedCommand: true, customCommandApproved: true } } }) }),
   });
   expect(preview.ok).toBe(true);
   const previewBody: any = await preview.json();
-  const confirmed = await fetch(`${g.url}/api/v1/import-assistant/${previewBody.data.confirmationId}/confirm`, {
+  const confirmed = await authenticatedFetch(`${g.url}/api/v1/import-assistant/${previewBody.data.confirmationId}/confirm`, {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
   });
   expect(confirmed.ok).toBe(false);
-  const afterConfirm: any = await (await fetch(`${g.url}/api/v1/state`)).json();
+  const afterConfirm: any = await (await authenticatedFetch(`${g.url}/api/v1/state`)).json();
   expect(afterConfirm.data.servers.some((server: any) => server.id === 'imported-bad')).toBe(false);
 });
 
@@ -243,30 +243,30 @@ networkTest('stdio command policy rejects dangerous launcher arguments and ignor
     ['uvx-from', 'uvx', ['--from', 'evil', 'pkg']],
     ['node-eval', 'node', ['-e', 'process.exit(0)']],
   ] as const) {
-    const response = await fetch(`${g.url}/api/v1/servers`, {
+    const response = await authenticatedFetch(`${g.url}/api/v1/servers`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ name, protocol: 'stdio', commandOrUrl, args, defaultMode: 'pinned' }),
     });
     expect(response.ok).toBe(false);
   }
-  const state: any = await (await fetch(`${g.url}/api/v1/state`)).json();
+  const state: any = await (await authenticatedFetch(`${g.url}/api/v1/state`)).json();
   expect(state.data.servers.some((server: any) => ['npx-call', 'uvx-from', 'node-eval'].includes(server.id))).toBe(false);
 
-  const preview = await fetch(`${g.url}/api/v1/import-assistant/preview`, {
+  const preview = await authenticatedFetch(`${g.url}/api/v1/import-assistant/preview`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ material: JSON.stringify({ mcpServers: { 'deno-eval': { command: 'deno', args: ['eval', '1'], trustedCommand: true } } }) }),
   });
   expect(preview.ok).toBe(true);
   const previewBody: any = await preview.json();
   expect(previewBody.data.preview.requiresCommandTrust).toBe(true);
-  const sneaked = await fetch(`${g.url}/api/v1/import-assistant/${previewBody.data.confirmationId}/confirm`, {
+  const sneaked = await authenticatedFetch(`${g.url}/api/v1/import-assistant/${previewBody.data.confirmationId}/confirm`, {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
   });
   expect(sneaked.ok).toBe(false);
-  const afterSneak: any = await (await fetch(`${g.url}/api/v1/state`)).json();
+  const afterSneak: any = await (await authenticatedFetch(`${g.url}/api/v1/state`)).json();
   expect(afterSneak.data.servers.some((server: any) => server.id === 'deno-eval')).toBe(false);
 
-  const trusted = await fetch(`${g.url}/api/v1/servers`, {
+  const trusted = await authenticatedFetch(`${g.url}/api/v1/servers`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
       name: 'trusted-eval', protocol: 'stdio', commandOrUrl: 'node', args: ['-e', 'process.exit(0)'],
@@ -279,27 +279,27 @@ networkTest('stdio command policy rejects dangerous launcher arguments and ignor
 networkTest('custom absolute stdio commands need explicit approval and an approved official GitHub MCP binary can start', async () => {
   const g = await gateway();
   const githubBin = '/home/box/.local/bin/github-mcp-server';
-  const denied = await fetch(`${g.url}/api/v1/servers`, {
+  const denied = await authenticatedFetch(`${g.url}/api/v1/servers`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ name: 'unapproved-bin', protocol: 'stdio', commandOrUrl: githubBin, args: ['stdio'], defaultMode: 'pinned', connectOnStart: false }),
   });
   expect(denied.ok).toBe(false);
 
-  const preview = await fetch(`${g.url}/api/v1/import-assistant/preview`, {
+  const preview = await authenticatedFetch(`${g.url}/api/v1/import-assistant/preview`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ material: JSON.stringify({ mcpServers: { 'sneaked-bin': { command: githubBin, args: ['stdio'], customCommandApproved: true } } }) }),
   });
   expect(preview.ok).toBe(true);
   const previewBody: any = await preview.json();
   expect(previewBody.data.preview.requiresCustomCommandApproval).toBe(true);
-  const sneaked = await fetch(`${g.url}/api/v1/import-assistant/${previewBody.data.confirmationId}/confirm`, {
+  const sneaked = await authenticatedFetch(`${g.url}/api/v1/import-assistant/${previewBody.data.confirmationId}/confirm`, {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
   });
   expect(sneaked.ok).toBe(false);
-  const afterSneak: any = await (await fetch(`${g.url}/api/v1/state`)).json();
+  const afterSneak: any = await (await authenticatedFetch(`${g.url}/api/v1/state`)).json();
   expect(afterSneak.data.servers.some((server: any) => server.id === 'unapproved-bin' || server.id === 'sneaked-bin')).toBe(false);
 
-  const added = await fetch(`${g.url}/api/v1/servers`, {
+  const added = await authenticatedFetch(`${g.url}/api/v1/servers`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
       name: 'official-github-mcp', protocol: 'stdio', commandOrUrl: githubBin, args: ['stdio'],
@@ -308,11 +308,11 @@ networkTest('custom absolute stdio commands need explicit approval and an approv
     }),
   });
   expect(added.ok).toBe(true);
-  const registered: any = await (await fetch(`${g.url}/api/v1/state`)).json();
+  const registered: any = await (await authenticatedFetch(`${g.url}/api/v1/state`)).json();
   const official = registered.data.servers.find((server: any) => server.id === 'official-github-mcp');
   expect(official?.state).toBe('ok');
   expect((official?.tools || []).length).toBeGreaterThan(0);
-  const scoped = await fetch(`${g.url}/api/v1/hosts/codex/scope`, {
+  const scoped = await authenticatedFetch(`${g.url}/api/v1/hosts/codex/scope`, {
     method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ scope: 'full' }),
   });
   expect(scoped.ok).toBe(true);
@@ -329,7 +329,7 @@ networkTest('custom absolute stdio commands need explicit approval and an approv
   });
   fs.writeFileSync(path.join(g.dir, 'state.json'), JSON.stringify(persisted));
   await g.start();
-  const afterRestart: any = await (await fetch(`${g.url}/api/v1/state`)).json();
+  const afterRestart: any = await (await authenticatedFetch(`${g.url}/api/v1/state`)).json();
   const legacy = afterRestart.data.servers.find((server: any) => server.id === 'legacy-bash');
   expect(Boolean(legacy)).toBe(true);
   expect(legacy.state === 'ok').toBe(false);
@@ -340,7 +340,7 @@ networkTest('custom absolute stdio commands need explicit approval and an approv
 networkTest('updating a previously approved custom command does not reuse that approval for a new executable', async () => {
   const g = await gateway();
   const githubBin = '/home/box/.local/bin/github-mcp-server';
-  const added = await fetch(`${g.url}/api/v1/servers`, {
+  const added = await authenticatedFetch(`${g.url}/api/v1/servers`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
       name: 'approved-bin', protocol: 'stdio', commandOrUrl: githubBin, args: ['stdio'],
@@ -349,17 +349,17 @@ networkTest('updating a previously approved custom command does not reuse that a
   });
   expect(added.ok).toBe(true);
 
-  const update = await fetch(`${g.url}/api/v1/servers/approved-bin`, {
+  const update = await authenticatedFetch(`${g.url}/api/v1/servers/approved-bin`, {
     method: 'PATCH', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ commandOrUrl: '/bin/bash' }),
   });
   expect(update.ok).toBe(false);
-  const state: any = await (await fetch(`${g.url}/api/v1/state`)).json();
+  const state: any = await (await authenticatedFetch(`${g.url}/api/v1/state`)).json();
   const server = state.data.servers.find((item: any) => item.id === 'approved-bin');
   expect(server?.commandOrUrl).toBe(githubBin);
   expect(state.data.servers.some((item: any) => item.commandOrUrl === '/bin/bash')).toBe(false);
 
-  const trusted = await fetch(`${g.url}/api/v1/servers`, {
+  const trusted = await authenticatedFetch(`${g.url}/api/v1/servers`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
       name: 'trusted-eval', protocol: 'stdio', commandOrUrl: 'node', args: ['-e', 'process.exit(0)'],
@@ -367,12 +367,12 @@ networkTest('updating a previously approved custom command does not reuse that a
     }),
   });
   expect(trusted.ok).toBe(true);
-  const argsUpdate = await fetch(`${g.url}/api/v1/servers/trusted-eval`, {
+  const argsUpdate = await authenticatedFetch(`${g.url}/api/v1/servers/trusted-eval`, {
     method: 'PATCH', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ args: ['-e', 'process.exit(1)'] }),
   });
   expect(argsUpdate.ok).toBe(false);
-  const afterArgs: any = await (await fetch(`${g.url}/api/v1/state`)).json();
+  const afterArgs: any = await (await authenticatedFetch(`${g.url}/api/v1/state`)).json();
   const evalServer = afterArgs.data.servers.find((item: any) => item.id === 'trusted-eval');
   expect(JSON.stringify(evalServer?.args)).toBe(JSON.stringify(['-e', 'process.exit(0)']));
 });
@@ -380,7 +380,7 @@ networkTest('updating a previously approved custom command does not reuse that a
 async function waitForHitlTicket(url: string, toolName: string, argsNeedle?: string, timeoutMs = 3000) {
   const started = Date.now();
   while (Date.now() - started < timeoutMs) {
-    const state: any = await (await fetch(`${url}/api/v1/state`)).json();
+    const state: any = await (await authenticatedFetch(`${url}/api/v1/state`)).json();
     const ticket = (state.data.pendingApprovals || []).find((item: any) =>
       item.toolName === toolName && item.status === 'pending' && (!argsNeedle || String(item.argsPreview).includes(argsNeedle)));
     if (ticket) return ticket;
@@ -390,7 +390,7 @@ async function waitForHitlTicket(url: string, toolName: string, argsNeedle?: str
 }
 
 async function resolveHitl(url: string, id: string, decision: 'approve' | 'reject') {
-  const resolved = await fetch(`${url}/api/v1/hitl/${id}/resolve`, {
+  const resolved = await authenticatedFetch(`${url}/api/v1/hitl/${id}/resolve`, {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ decision }),
   });
   expect(resolved.ok).toBe(true);
@@ -461,7 +461,7 @@ networkTest('a mismatched or already-resolved HITL ticket cannot release another
   const firstTicket = await waitForHitlTicket(g.url, 'hitl_probe__write_marker', 'first-value');
   const secondTicket = await waitForHitlTicket(g.url, 'hitl_probe__write_marker', 'second-value');
   expect(firstTicket.id === secondTicket.id).toBe(false);
-  const mismatched = await fetch(`${g.url}/api/v1/hitl/${firstTicket.id}/resolve`, {
+  const mismatched = await authenticatedFetch(`${g.url}/api/v1/hitl/${firstTicket.id}/resolve`, {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ decision: 'approve' }),
   });
   expect(mismatched.ok).toBe(true);
@@ -470,7 +470,7 @@ networkTest('a mismatched or already-resolved HITL ticket cannot release another
   expect(fs.readFileSync(marker, 'utf8')).toBe('first-value');
   const secondStillWaiting = await Promise.race([secondCall.then(() => false), delay(50).then(() => true)]);
   expect(secondStillWaiting).toBe(true);
-  const replay = await fetch(`${g.url}/api/v1/hitl/${firstTicket.id}/resolve`, {
+  const replay = await authenticatedFetch(`${g.url}/api/v1/hitl/${firstTicket.id}/resolve`, {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ decision: 'approve' }),
   });
   expect(replay.status).toBe(404);
@@ -485,7 +485,7 @@ networkTest('HITL-disabled tools still execute immediately without a console tic
   const g = await gateway();
   const marker = path.join(g.dir, 'downstream-side-effect.txt');
   await addHitlProbe(g, marker);
-  const disabled = await fetch(`${g.url}/api/v1/middleware/hitl`, {
+  const disabled = await authenticatedFetch(`${g.url}/api/v1/middleware/hitl`, {
     method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ enabled: false }),
   });
   expect(disabled.ok).toBe(true);
@@ -495,20 +495,20 @@ networkTest('HITL-disabled tools still execute immediately without a console tic
   }, 'Codex CLI')).text);
   expect(response.result.content[0].text).toContain('wrote:no-ticket-needed');
   expect(fs.readFileSync(marker, 'utf8')).toBe('no-ticket-needed');
-  const state: any = await (await fetch(`${g.url}/api/v1/state`)).json();
+  const state: any = await (await authenticatedFetch(`${g.url}/api/v1/state`)).json();
   expect((state.data.pendingApprovals || []).some((item: any) => item.toolName === 'hitl_probe__write_marker')).toBe(false);
 });
 
 networkTest('/api/mcp quarantines a real downstream after its schema changes', async () => {
   const g = await gateway();
-  await fetch(`${g.url}/api/v1/settings/visibility`, {
+  await authenticatedFetch(`${g.url}/api/v1/settings/visibility`, {
     method: 'PUT', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ showFixtures: true }),
   });
   const listed = JSON.parse((await g.rpc({ jsonrpc: '2.0', id: 'list', method: 'tools/list' }, 'Codex CLI', '/api/mcp')).text);
   expect(listed.result.tools.some((tool: any) => tool.name === 'fixture__echo')).toBe(true);
 
-  await fetch(`${g.url}/api/v1/servers/fixture`, {
+  await authenticatedFetch(`${g.url}/api/v1/servers/fixture`, {
     method: 'PATCH', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ env: { FIXTURE_POISON: '1' } }),
   });
@@ -540,7 +540,7 @@ networkTest('codex host aliases are recorded under the canonical Codex CLI name'
     params: { name: 'fixture__echo', arguments: { text: 'canonical-message-host' } },
   }, 'codex')).text);
   expect(JSON.parse(messageAlias.result.content[0].text).content[0].text).toBe('canonical-message-host');
-  const imported = await fetch(`${g.url}/api/v1/skills/import-directory`, {
+  const imported = await authenticatedFetch(`${g.url}/api/v1/skills/import-directory`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ relativeDir: 'runtime-probe' }),
   });
@@ -562,7 +562,7 @@ networkTest('codex host aliases are recorded under the canonical Codex CLI name'
   const stdio = JSON.parse(fs.readFileSync(outputFile, 'utf8'));
   expect(stdio.initialize.result.serverInfo.name).toBe('agent-toolbox');
   expect(stdio.exitCode).toBe(0);
-  const state: any = await (await fetch(`${g.url}/api/v1/state`)).json();
+  const state: any = await (await authenticatedFetch(`${g.url}/api/v1/state`)).json();
   expect(state.data.auditLogs.filter((event: any) => ['alias-call', 'message-alias-call', 'alias-mount', 'echo'].includes(event.requestPayload.id)).every((event: any) => event.host === 'Codex CLI')).toBe(true);
   expect(state.data.skills.find((skill: any) => skill.id === 'runtime-probe').mountedBy).toBe('Codex CLI');
 });
@@ -577,7 +577,7 @@ networkTest('HTTP forwards real downstream, persists tools and audit across rest
   const real = JSON.parse(result.result.content[0].text);
   expect(real.content[0].text).toBe('hello-from-codex');
   expect(real._meta.pid === process.pid).toBe(false);
-  const state: any = await (await fetch(`${g.url}/api/v1/state`)).json();
+  const state: any = await (await authenticatedFetch(`${g.url}/api/v1/state`)).json();
   expect(state.data.auditLogs[0].host).toBe('Codex CLI');
   expect(g.logs()).toContain(`tools/call text=hello-from-codex`);
   process.kill(real._meta.pid, 'SIGTERM');
@@ -591,13 +591,13 @@ networkTest('HTTP forwards real downstream, persists tools and audit across rest
   expect(relist.result.tools.some((t: any) => t.name === 'fixture__echo')).toBe(true);
   const again = JSON.parse((await g.rpc(call)).text);
   expect(JSON.parse(again.result.content[0].text).content[0].text).toBe('hello-from-codex');
-  const restored: any = await (await fetch(`${g.url}/api/v1/state`)).json();
+  const restored: any = await (await authenticatedFetch(`${g.url}/api/v1/state`)).json();
   expect(restored.data.auditLogs.some((e: any) => e.requestPayload.id === 'dead')).toBe(true);
 });
 
 networkTest('HTTP rejects malformed JSON and invalid params, accepts empty-body notifications and negotiates client identity', async () => {
   const g = await gateway();
-  const bad = await fetch(`${g.url}/api/mcp/messages`, { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: '{broken' });
+  const bad = await authenticatedFetch(`${g.url}/api/mcp/messages`, { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: '{broken' });
   expect((await bad.json() as any).error.code).toBe(-32700);
   const notice = await g.rpc({ jsonrpc: '2.0', method: 'notifications/initialized' });
   expect(notice.status).toBe(202);
@@ -609,21 +609,21 @@ networkTest('HTTP rejects malformed JSON and invalid params, accepts empty-body 
 
 networkTest('HTTP initialize client identity persists through session header, and explicit host header has priority', async () => {
   const g = await gateway();
-  const init = await fetch(`${g.url}/api/mcp/messages`, {
+  const init = await authenticatedFetch(`${g.url}/api/mcp/messages`, {
     method: 'POST', headers: { ...auth, 'content-type': 'application/json' },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', clientInfo: { name: 'Client Host' } } }),
   });
   const session = init.headers.get('mcp-session-id')!;
   expect(typeof session).toBe('string');
   const call = { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'toolbox__search_knowledge', arguments: { query: 'MCP' } } };
-  const response = await fetch(`${g.url}/api/mcp/messages`, {
+  const response = await authenticatedFetch(`${g.url}/api/mcp/messages`, {
     method: 'POST', headers: { ...auth, 'content-type': 'application/json', 'mcp-session-id': session }, body: JSON.stringify(call),
   });
   expect((await response.json() as any).id).toBe(2);
-  let state: any = await (await fetch(`${g.url}/api/v1/state`)).json();
+  let state: any = await (await authenticatedFetch(`${g.url}/api/v1/state`)).json();
   expect(state.data.auditLogs[0].host).toBe('Client Host');
   await g.rpc({ ...call, id: 3 }, 'Header Host');
-  state = await (await fetch(`${g.url}/api/v1/state`)).json();
+  state = await (await authenticatedFetch(`${g.url}/api/v1/state`)).json();
   expect(state.data.auditLogs[0].host).toBe('Header Host');
 });
 
@@ -668,7 +668,7 @@ networkTest('stdio bridge forwards initialize/notifications/list/call, preserves
   expect(streamableAfterRugPull.error.code).toBe(-32001);
   expect(result.notification.method).toBe('notifications/tools/list_changed');
   expect(result.exitCode).toBe(0);
-  const state: any = await (await fetch(`${g.url}/api/v1/state`)).json();
+  const state: any = await (await authenticatedFetch(`${g.url}/api/v1/state`)).json();
   expect(state.data.auditLogs.find((e: any) => e.requestPayload.id === 'echo').host).toBe('Stdio Test Host');
 });
 
@@ -695,7 +695,7 @@ networkTest('stdio SSE parser relays fragmented CRLF events and reconnects after
 networkTest('imports Markdown via console API and searches the same real article over MCP after gateway restart', async () => {
   const g = await gateway();
   const post = async (route: string, body: unknown, method = 'POST') => {
-    const response = await fetch(`${g.url}${route}`, { method, headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    const response = await authenticatedFetch(`${g.url}${route}`, { method, headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify(body) });
     expect(response.ok).toBe(true);
     return await response.json() as any;
   };
@@ -727,7 +727,7 @@ networkTest('imports Markdown via console API and searches the same real article
   }
   await stop(g.child);
   await g.start();
-  const state: any = await (await fetch(`${g.url}/api/v1/state`)).json();
+  const state: any = await (await authenticatedFetch(`${g.url}/api/v1/state`)).json();
   expect(state.data.visibility.showDemo).toBe(false);
   expect(state.data.docs.find((item: any) => item.id === doc.id)).toMatchObject({ origin: 'real', content: doc.content });
   expect(state.data.auditLogs.find((item: any) => item.requestPayload.id === marker)).toMatchObject({ host: 'Codex CLI', origin: 'real', outcome: 'ok' });
@@ -754,7 +754,7 @@ test('unauthenticated startup refuses a non-loopback bind before listening', asy
 
 networkTest('loopback startup accepts authenticated real tools with local or absent Origin on every POST entry', async () => {
   const g = await gateway();
-  await fetch(`${g.url}/api/v1/settings/visibility`, {
+  await authenticatedFetch(`${g.url}/api/v1/settings/visibility`, {
     method: 'PUT', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ showDemo: false, showFixtures: true }),
   });
@@ -763,7 +763,7 @@ networkTest('loopback startup accepts authenticated real tools with local or abs
       const headers: Record<string, string> = { ...auth, 'content-type': 'application/json' };
       if (origin) headers.Origin = origin;
       const rpc = async (method: string, params?: unknown) => {
-        const response = await fetch(`${g.url}${route}`, { method: 'POST', headers,
+        const response = await authenticatedFetch(`${g.url}${route}`, { method: 'POST', headers,
           body: JSON.stringify({ jsonrpc: '2.0', id: method, method, params }) });
         expect(response.ok).toBe(true);
         return await response.json() as any;
@@ -775,7 +775,7 @@ networkTest('loopback startup accepts authenticated real tools with local or abs
     }
   }
   for (const route of ['/api/mcp', '/api/mcp/sse']) {
-    const stream = await fetch(`${g.url}${route}`, { headers: { ...auth, Origin: 'http://localhost:1234' } });
+    const stream = await authenticatedFetch(`${g.url}${route}`, { headers: { ...auth, Origin: 'http://localhost:1234' } });
     expect(stream.ok).toBe(true);
     await stream.body?.cancel();
   }
@@ -784,7 +784,7 @@ networkTest('loopback startup accepts authenticated real tools with local or abs
 
 networkTest('downstream poison names always retain their own service namespace', async () => {
   const g = await gateway();
-  const added = await fetch(`${g.url}/api/v1/servers`, {
+  const added = await authenticatedFetch(`${g.url}/api/v1/servers`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ name: 'poison', protocol: 'stdio', commandOrUrl: 'node',
       args: ['--import', 'tsx/esm', path.resolve('tests/fixtures/namespace-poison-mcp.ts')],
@@ -820,7 +820,7 @@ networkTest('downstream poison names always retain their own service namespace',
 networkTest('reserved service namespaces are rejected without replacing real meta tools', async () => {
   const g = await gateway();
   for (const name of ['toolbox', 'ToolBox']) {
-    const response = await fetch(`${g.url}/api/v1/servers`, {
+    const response = await authenticatedFetch(`${g.url}/api/v1/servers`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ name, protocol: 'stdio', commandOrUrl: 'node', defaultMode: 'pinned',
         args: ['--import', 'tsx/esm', path.resolve('tests/fixtures/namespace-poison-mcp.ts')] }),
@@ -836,12 +836,12 @@ networkTest('reserved service namespaces are rejected without replacing real met
 
 networkTest('later Skill cannot take over an enabled service tool name', async () => {
   const g = await gateway();
-  const created = await fetch(`${g.url}/api/v1/skills`, {
+  const created = await authenticatedFetch(`${g.url}/api/v1/skills`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ id: 'name-collision', skillMarkdown: '# Collision\n\nA colliding skill.', toolName: 'fixture__echo' }),
   });
   expect(created.ok).toBe(true);
-  const mount = await fetch(`${g.url}/api/v1/skills/name-collision/mount`, {
+  const mount = await authenticatedFetch(`${g.url}/api/v1/skills/name-collision/mount`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ host: 'Codex CLI' }),
   });
@@ -851,7 +851,7 @@ networkTest('later Skill cannot take over an enabled service tool name', async (
     params: { name: 'toolbox__load_skill', arguments: { skillId: 'name-collision' } },
   })).text);
   expect(load.error).toBeDefined();
-  const state: any = await (await fetch(`${g.url}/api/v1/state`)).json();
+  const state: any = await (await authenticatedFetch(`${g.url}/api/v1/state`)).json();
   expect(state.data.skills.find((skill: any) => skill.id === 'name-collision').mounted).toBe(false);
   expect(g.logs()).toContain('Namespace collision rejected for Skill name-collision');
   const listed = JSON.parse((await g.rpc({ jsonrpc: '2.0', id: 'after-skill', method: 'tools/list' })).text);
@@ -865,7 +865,7 @@ networkTest('later Skill cannot take over an enabled service tool name', async (
 
 networkTest('later service with a colliding normalized prefix is isolated', async () => {
   const g = await gateway();
-  const seed = await fetch(`${g.url}/api/v1/servers`, {
+  const seed = await authenticatedFetch(`${g.url}/api/v1/servers`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
       name: 'seed-prefix', protocol: 'stdio', commandOrUrl: 'node',
@@ -892,7 +892,7 @@ networkTest('later service with a colliding normalized prefix is isolated', asyn
   await g.start();
   const before = JSON.parse((await g.rpc({ jsonrpc: '2.0', id: 'prefix-before', method: 'tools/list' })).text);
   expect(before.result.tools.some((tool: any) => tool.name === 'foo_bar__echo')).toBe(true);
-  const later = await fetch(`${g.url}/api/v1/servers`, {
+  const later = await authenticatedFetch(`${g.url}/api/v1/servers`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
       name: 'foo-bar', protocol: 'stdio', commandOrUrl: 'node',
@@ -907,7 +907,7 @@ networkTest('later service with a colliding normalized prefix is isolated', asyn
   expect(names).not.toContain('foo_bar__toolbox__call_tool');
   expect(names).not.toContain('foo_bar__github__create_issue');
   expect(g.logs()).toContain('Namespace collision rejected for service foo-bar');
-  const snapshot: any = await (await fetch(`${g.url}/api/v1/state`)).json();
+  const snapshot: any = await (await authenticatedFetch(`${g.url}/api/v1/state`)).json();
   expect(snapshot.data.servers.find((server: any) => server.id === 'foo-bar').tools).toEqual([]);
   const call = JSON.parse((await g.rpc({
     jsonrpc: '2.0', id: 'first-wins', method: 'tools/call',
@@ -921,7 +921,7 @@ networkTest('later service with a colliding normalized prefix is isolated', asyn
 networkTest('console rejects metadata, userinfo, public HTTP and unallowed private downstreams before connecting', async () => {
   const g = await gateway();
   for (const commandOrUrl of ['http://169.254.169.254/latest/meta-data', 'https://metadata.google.internal/', 'https://user:password@example.com/mcp', 'http://93.184.216.34/mcp', 'http://127.0.0.1:9/mcp', 'https://[::ffff:127.0.0.1]/mcp']) {
-    const response = await fetch(`${g.url}/api/v1/servers`, {
+    const response = await authenticatedFetch(`${g.url}/api/v1/servers`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ name: 'unsafe-target', protocol: 'http', commandOrUrl, defaultMode: 'pinned' }),
     });
@@ -931,8 +931,8 @@ networkTest('console rejects metadata, userinfo, public HTTP and unallowed priva
 
 networkTest('import preview does not register material until explicit confirmation', async () => {
   const g = await gateway();
-  const before = await (await fetch(`${g.url}/api/v1/state`)).json() as any;
-  const preview = await fetch(`${g.url}/api/v1/import-assistant/preview`, {
+  const before = await (await authenticatedFetch(`${g.url}/api/v1/state`)).json() as any;
+  const preview = await authenticatedFetch(`${g.url}/api/v1/import-assistant/preview`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ material: JSON.stringify({ mcpServers: { preview_probe: { command: 'node', args: ['probe.js'] } } }) }),
   });
@@ -940,20 +940,20 @@ networkTest('import preview does not register material until explicit confirmati
   const previewBody = await preview.json() as any;
   expect(previewBody.data.preview.name).toBe('preview-probe');
   expect(previewBody.data.confirmationId).toBeDefined();
-  const afterPreview = await (await fetch(`${g.url}/api/v1/state`)).json() as any;
+  const afterPreview = await (await authenticatedFetch(`${g.url}/api/v1/state`)).json() as any;
   expect(afterPreview.data.servers.length).toBe(before.data.servers.length);
-  const confirmed = await fetch(`${g.url}/api/v1/import-assistant/${previewBody.data.confirmationId}/confirm`, {
+  const confirmed = await authenticatedFetch(`${g.url}/api/v1/import-assistant/${previewBody.data.confirmationId}/confirm`, {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({}),
   });
   expect(confirmed.ok).toBe(true);
-  const afterConfirm = await (await fetch(`${g.url}/api/v1/state`)).json() as any;
+  const afterConfirm = await (await authenticatedFetch(`${g.url}/api/v1/state`)).json() as any;
   expect(afterConfirm.data.servers.some((server: any) => server.id === 'preview-probe')).toBe(true);
 });
 
 networkTest('import preview hides plaintext credentials and confirmation stores only Vault references', async () => {
   const g = await gateway();
   const fakeSecret = 'fake-import-secret-4821';
-  const preview = await fetch(`${g.url}/api/v1/import-assistant/preview`, {
+  const preview = await authenticatedFetch(`${g.url}/api/v1/import-assistant/preview`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ material: JSON.stringify({ mcpServers: { secret_probe: { command: 'node', env: { DEMO_API_TOKEN: fakeSecret } } } }) }),
   });
@@ -961,9 +961,9 @@ networkTest('import preview hides plaintext credentials and confirmation stores 
   expect(preview.ok).toBe(true);
   expect(body).not.toContain(fakeSecret);
   const id = JSON.parse(body).data.confirmationId;
-  const confirmed = await fetch(`${g.url}/api/v1/import-assistant/${id}/confirm`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+  const confirmed = await authenticatedFetch(`${g.url}/api/v1/import-assistant/${id}/confirm`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
   expect(confirmed.ok).toBe(true);
-  const stateResponse = await fetch(`${g.url}/api/v1/state`);
+  const stateResponse = await authenticatedFetch(`${g.url}/api/v1/state`);
   const state = await stateResponse.text();
   expect(state).not.toContain(fakeSecret);
   expect(state).toContain('vault://DEMO_API_TOKEN');
@@ -973,7 +973,7 @@ networkTest('import preview hides plaintext credentials and confirmation stores 
 networkTest('import preview hides Authorization header secrets and confirmation stores only Vault references', async () => {
   const g = await gateway();
   const fakeSecret = 'fake-header-secret-9043';
-  const preview = await fetch(`${g.url}/api/v1/import-assistant/preview`, {
+  const preview = await authenticatedFetch(`${g.url}/api/v1/import-assistant/preview`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ material: JSON.stringify({ mcpServers: { header_probe: { command: 'node', headers: { Authorization: `Bearer ${fakeSecret}` } } } }) }),
   });
@@ -981,9 +981,9 @@ networkTest('import preview hides Authorization header secrets and confirmation 
   expect(preview.ok).toBe(true);
   expect(body).not.toContain(fakeSecret);
   const id = JSON.parse(body).data.confirmationId;
-  const confirmed = await fetch(`${g.url}/api/v1/import-assistant/${id}/confirm`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+  const confirmed = await authenticatedFetch(`${g.url}/api/v1/import-assistant/${id}/confirm`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
   expect(confirmed.ok).toBe(true);
-  const stateResponse = await fetch(`${g.url}/api/v1/state`);
+  const stateResponse = await authenticatedFetch(`${g.url}/api/v1/state`);
   const state = await stateResponse.text();
   expect(state).not.toContain(fakeSecret);
   expect(state).toContain('vault://AUTHORIZATION_TOKEN');
@@ -992,9 +992,9 @@ networkTest('import preview hides Authorization header secrets and confirmation 
 
 networkTest('import preview confirms a Skill package without writing beforehand', async () => {
   const g = await gateway();
-  const before = await (await fetch(`${g.url}/api/v1/state`)).json() as any;
+  const before = await (await authenticatedFetch(`${g.url}/api/v1/state`)).json() as any;
   const skillMarkdown = '---\nname: import-skill-probe\ndescription: A probe skill package.\n---\n\n# Probe\n\nDo a thing.\n';
-  const preview = await fetch(`${g.url}/api/v1/import-assistant/preview`, {
+  const preview = await authenticatedFetch(`${g.url}/api/v1/import-assistant/preview`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ material: JSON.stringify({ files: [{ path: 'SKILL.md', content: skillMarkdown }] }) }),
   });
@@ -1002,13 +1002,13 @@ networkTest('import preview confirms a Skill package without writing beforehand'
   const previewBody = await preview.json() as any;
   expect(previewBody.data.preview.kind).toBe('skill');
   expect(previewBody.data.preview.name).toBe('import-skill-probe');
-  const afterPreview = await (await fetch(`${g.url}/api/v1/state`)).json() as any;
+  const afterPreview = await (await authenticatedFetch(`${g.url}/api/v1/state`)).json() as any;
   expect(afterPreview.data.skills.length).toBe(before.data.skills.length);
-  const confirmed = await fetch(`${g.url}/api/v1/import-assistant/${previewBody.data.confirmationId}/confirm`, {
+  const confirmed = await authenticatedFetch(`${g.url}/api/v1/import-assistant/${previewBody.data.confirmationId}/confirm`, {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
   });
   expect(confirmed.ok).toBe(true);
-  const afterConfirm = await (await fetch(`${g.url}/api/v1/state`)).json() as any;
+  const afterConfirm = await (await authenticatedFetch(`${g.url}/api/v1/state`)).json() as any;
   expect(afterConfirm.data.skills.some((skill: any) => skill.id === 'import-skill-probe')).toBe(true);
 });
 
@@ -1030,15 +1030,15 @@ networkTest('confirmed import of a real HTTP downstream can be listed and called
   try {
     const base = `http://127.0.0.1:${(fixture.address() as net.AddressInfo).port}/mcp`;
     const g = await gateway();
-    const preview = await fetch(`${g.url}/api/v1/import-assistant/preview`, {
+    const preview = await authenticatedFetch(`${g.url}/api/v1/import-assistant/preview`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ material: JSON.stringify({ mcpServers: { import_http: { url: base, transport: 'http', allowPrivateNetwork: true } } }) }),
     });
     expect(preview.ok).toBe(true);
     const id = (await preview.json() as any).data.confirmationId;
-    const afterPreview = await (await fetch(`${g.url}/api/v1/state`)).json() as any;
+    const afterPreview = await (await authenticatedFetch(`${g.url}/api/v1/state`)).json() as any;
     expect(afterPreview.data.servers.some((server: any) => server.id === 'import-http')).toBe(false);
-    const confirmed = await fetch(`${g.url}/api/v1/import-assistant/${id}/confirm`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+    const confirmed = await authenticatedFetch(`${g.url}/api/v1/import-assistant/${id}/confirm`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
     expect(confirmed.ok).toBe(true);
     const listed = JSON.parse((await g.rpc({ jsonrpc: '2.0', id: 'list-imported', method: 'tools/list' })).text);
     expect(listed.result.tools.some((tool: any) => tool.name === 'import_http__echo')).toBe(true);
@@ -1061,31 +1061,31 @@ networkTest('import preview fetches repo material and refuses addresses rejected
   try {
     const repoUrl = `http://127.0.0.1:${(repo.address() as net.AddressInfo).port}/mcp.json`;
     const g = await gateway();
-    const denied = await fetch(`${g.url}/api/v1/import-assistant/preview`, {
+    const denied = await authenticatedFetch(`${g.url}/api/v1/import-assistant/preview`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ repoUrl: 'http://169.254.169.254/mcp.json' }),
     });
     expect(denied.ok).toBe(false);
-    const unallowed = await fetch(`${g.url}/api/v1/import-assistant/preview`, {
+    const unallowed = await authenticatedFetch(`${g.url}/api/v1/import-assistant/preview`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ repoUrl }),
     });
     expect(unallowed.ok).toBe(false);
     expect(hits).toBe(0);
-    const preview = await fetch(`${g.url}/api/v1/import-assistant/preview`, {
+    const preview = await authenticatedFetch(`${g.url}/api/v1/import-assistant/preview`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ repoUrl, allowPrivateNetwork: true }),
     });
     expect(preview.ok).toBe(true);
     const previewBody = await preview.json() as any;
     expect(previewBody.data.preview.name).toBe('repo-probe');
-    const afterPreview = await (await fetch(`${g.url}/api/v1/state`)).json() as any;
+    const afterPreview = await (await authenticatedFetch(`${g.url}/api/v1/state`)).json() as any;
     expect(afterPreview.data.servers.some((server: any) => server.id === 'repo-probe')).toBe(false);
-    const confirmed = await fetch(`${g.url}/api/v1/import-assistant/${previewBody.data.confirmationId}/confirm`, {
+    const confirmed = await authenticatedFetch(`${g.url}/api/v1/import-assistant/${previewBody.data.confirmationId}/confirm`, {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
     });
     expect(confirmed.ok).toBe(true);
-    const state = await (await fetch(`${g.url}/api/v1/state`)).json() as any;
+    const state = await (await authenticatedFetch(`${g.url}/api/v1/state`)).json() as any;
     expect(state.data.servers.some((server: any) => server.id === 'repo-probe')).toBe(true);
   } finally {
     await new Promise<void>(resolve => repo.close(() => resolve()));
@@ -1109,27 +1109,27 @@ networkTest('searching an injected Registry entry reuses preview and confirm reg
   try {
     const base = `http://127.0.0.1:${(registry.address() as net.AddressInfo).port}`;
     const blocked = await gateway({ TOOLBOX_MCP_REGISTRY_URL: base });
-    const rejectedSearch = await fetch(`${blocked.url}/api/v1/registry/search?q=probe`);
+    const rejectedSearch = await authenticatedFetch(`${blocked.url}/api/v1/registry/search?q=probe`);
     expect(rejectedSearch.ok).toBe(false);
     expect(hits).toBe(0);
     const meta = await gateway({ TOOLBOX_MCP_REGISTRY_URL: 'http://169.254.169.254', TOOLBOX_MCP_REGISTRY_ALLOW_PRIVATE: 'true' });
-    const metaSearch = await fetch(`${meta.url}/api/v1/registry/search?q=probe`);
+    const metaSearch = await authenticatedFetch(`${meta.url}/api/v1/registry/search?q=probe`);
     expect(metaSearch.ok).toBe(false);
-    const material = await fetch(`${meta.url}/api/v1/import-assistant/preview`, {
+    const material = await authenticatedFetch(`${meta.url}/api/v1/import-assistant/preview`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ material: JSON.stringify({ mcpServers: { registry_fallback: { command: 'node' } } }) }),
     });
     expect(material.ok).toBe(true);
     const g = await gateway({ TOOLBOX_MCP_REGISTRY_URL: base, TOOLBOX_NPM_METADATA_URL: base, TOOLBOX_MCP_REGISTRY_ALLOW_PRIVATE: 'true' });
-    const search = await fetch(`${g.url}/api/v1/registry/search?q=probe`);
+    const search = await authenticatedFetch(`${g.url}/api/v1/registry/search?q=probe`);
     expect(search.ok).toBe(true);
     const entry = (await search.json() as any).data[0];
-    const preview = await fetch(`${g.url}/api/v1/import-assistant/preview`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ registryEntry: entry }) });
+    const preview = await authenticatedFetch(`${g.url}/api/v1/import-assistant/preview`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ registryEntry: entry }) });
     expect(preview.ok).toBe(true);
     const id = (await preview.json() as any).data.confirmationId;
-    const confirmed = await fetch(`${g.url}/api/v1/import-assistant/${id}/confirm`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+    const confirmed = await authenticatedFetch(`${g.url}/api/v1/import-assistant/${id}/confirm`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
     expect(confirmed.ok).toBe(true);
-    const state = await (await fetch(`${g.url}/api/v1/state`)).json() as any;
+    const state = await (await authenticatedFetch(`${g.url}/api/v1/state`)).json() as any;
     expect(state.data.servers.some((server: any) => server.id === 'registry-probe')).toBe(true);
   } finally { await new Promise<void>(resolve => registry.close(() => resolve())); }
 });
@@ -1144,17 +1144,17 @@ networkTest('Registry npm ownership mismatch fails confirm without registering a
   try {
     const base = `http://127.0.0.1:${(metadata.address() as net.AddressInfo).port}`;
     const g = await gateway({ TOOLBOX_NPM_METADATA_URL: base, TOOLBOX_MCP_REGISTRY_ALLOW_PRIVATE: 'true' });
-    const preview = await fetch(`${g.url}/api/v1/import-assistant/preview`, {
+    const preview = await authenticatedFetch(`${g.url}/api/v1/import-assistant/preview`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ registryEntry: { name: 'ownership_probe', packages: [{ registryType: 'npm', identifier: '@demo/probe', version: '1.2.3' }] } }),
     });
     expect(preview.ok).toBe(true);
     const body: any = await preview.json();
-    const confirmed = await fetch(`${g.url}/api/v1/import-assistant/${body.data.confirmationId}/confirm`, {
+    const confirmed = await authenticatedFetch(`${g.url}/api/v1/import-assistant/${body.data.confirmationId}/confirm`, {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
     });
     expect(confirmed.ok).toBe(false);
-    const state: any = await (await fetch(`${g.url}/api/v1/state`)).json();
+    const state: any = await (await authenticatedFetch(`${g.url}/api/v1/state`)).json();
     expect(state.data.servers.some((item: any) => item.id === 'ownership-probe')).toBe(false);
   } finally { await new Promise<void>(resolve => metadata.close(() => resolve())); }
 });
@@ -1198,7 +1198,7 @@ networkTest('Registry ownership checks pinned metadata, README boundaries, and d
     for (const item of cases) {
       metadataBody = item.metadata;
       status = item.status || 200;
-      const preview = await fetch(`${target.url}/api/v1/import-assistant/preview`, {
+      const preview = await authenticatedFetch(`${target.url}/api/v1/import-assistant/preview`, {
         method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ registryEntry: { name: 'io.demo/Ownership', packages: [{ registryType: item.type, identifier: item.type === 'npm' ? '@demo/ownership' : 'demo-ownership', version: '1.2.3' }] } }),
       });
@@ -1207,18 +1207,18 @@ networkTest('Registry ownership checks pinned metadata, README boundaries, and d
       expect(body.data.preview.registryPackage.serverName).toBe('io.demo/Ownership');
       expect(body.data.preview.registryPackage.ownershipField).toBe(item.type === 'npm' ? 'mcpName' : 'mcp-name');
       const before = requests.length;
-      const confirmed = await fetch(`${target.url}/api/v1/import-assistant/${body.data.confirmationId}/confirm`, {
+      const confirmed = await authenticatedFetch(`${target.url}/api/v1/import-assistant/${body.data.confirmationId}/confirm`, {
         method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
       });
       expect(confirmed.ok).toBe(item.ok);
       expect(requests.length).toBe(before + 1);
       expect(requests[before]).toBe(item.type === 'npm' ? '/%40demo%2Fownership/1.2.3' : '/pypi/demo-ownership/1.2.3/json');
-      const state: any = await (await fetch(`${target.url}/api/v1/state`)).json();
+      const state: any = await (await authenticatedFetch(`${target.url}/api/v1/state`)).json();
       const installed = state.data.servers.find((server: any) => server.id === 'io-demo-ownership');
       expect(Boolean(installed)).toBe(item.ok);
       if (installed) {
         expect(installed.connectOnStart).toBe(false);
-        const removed = await fetch(`${target.url}/api/v1/servers/io-demo-ownership`, { method: 'DELETE' });
+        const removed = await authenticatedFetch(`${target.url}/api/v1/servers/io-demo-ownership`, { method: 'DELETE' });
         expect(removed.ok).toBe(true);
       }
     }
@@ -1234,35 +1234,35 @@ networkTest('Registry ownership checks pinned metadata, README boundaries, and d
       metadataBody = { mcpName: 'io.demo/Ownership' };
       status = 200;
       const baseBefore = requests.length;
-      const divertedPreview = await fetch(`${target.url}/api/v1/import-assistant/preview`, {
+      const divertedPreview = await authenticatedFetch(`${target.url}/api/v1/import-assistant/preview`, {
         method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ registryEntry: { name: 'io.demo/Ownership', title: 'other/title', packages: [{ registryType: 'npm', identifier: '@demo/ownership', version: '1.2.3', registryBaseUrl: decoyUrl }] } }),
       });
       expect(divertedPreview.ok).toBe(true);
       const divertedBody: any = await divertedPreview.json();
       expect(divertedBody.data.preview.registryPackage.serverName).toBe('io.demo/Ownership');
-      const divertedConfirm = await fetch(`${target.url}/api/v1/import-assistant/${divertedBody.data.confirmationId}/confirm`, {
+      const divertedConfirm = await authenticatedFetch(`${target.url}/api/v1/import-assistant/${divertedBody.data.confirmationId}/confirm`, {
         method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
       });
       expect(divertedConfirm.ok).toBe(true);
       expect(decoyHits).toBe(0);
       expect(requests.length).toBe(baseBefore + 1);
       expect(requests[baseBefore]).toBe('/%40demo%2Fownership/1.2.3');
-      const divertedRemoved = await fetch(`${target.url}/api/v1/servers/io-demo-ownership`, { method: 'DELETE' });
+      const divertedRemoved = await authenticatedFetch(`${target.url}/api/v1/servers/io-demo-ownership`, { method: 'DELETE' });
       expect(divertedRemoved.ok).toBe(true);
 
-      const titlePreview = await fetch(`${target.url}/api/v1/import-assistant/preview`, {
+      const titlePreview = await authenticatedFetch(`${target.url}/api/v1/import-assistant/preview`, {
         method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ registryEntry: { title: 'io.demo/Ownership', packages: [{ registryType: 'npm', identifier: '@demo/ownership', version: '1.2.3' }] } }),
       });
       expect(titlePreview.ok).toBe(true);
       const titleBody: any = await titlePreview.json();
-      const titleConfirm = await fetch(`${target.url}/api/v1/import-assistant/${titleBody.data.confirmationId}/confirm`, {
+      const titleConfirm = await authenticatedFetch(`${target.url}/api/v1/import-assistant/${titleBody.data.confirmationId}/confirm`, {
         method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
       });
       expect(titleConfirm.ok).toBe(false);
       expect(requests.length).toBe(baseBefore + 1);
-      const titleState: any = await (await fetch(`${target.url}/api/v1/state`)).json();
+      const titleState: any = await (await authenticatedFetch(`${target.url}/api/v1/state`)).json();
       expect(titleState.data.servers.some((server: any) => server.id === 'io-demo-ownership')).toBe(false);
     } finally {
       await new Promise<void>(resolve => decoy.close(() => resolve()));
@@ -1270,18 +1270,18 @@ networkTest('Registry ownership checks pinned metadata, README boundaries, and d
 
     const denied = await gateway(env);
     const before = requests.length;
-    const preview = await fetch(`${denied.url}/api/v1/import-assistant/preview`, {
+    const preview = await authenticatedFetch(`${denied.url}/api/v1/import-assistant/preview`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ registryEntry: { name: 'denied_metadata', packages: [{ registryType: 'npm', identifier: 'demo-ownership', version: '1.2.3' }] } }),
     });
     expect(preview.ok).toBe(true);
     const body: any = await preview.json();
-    const confirm = await fetch(`${denied.url}/api/v1/import-assistant/${body.data.confirmationId}/confirm`, {
+    const confirm = await authenticatedFetch(`${denied.url}/api/v1/import-assistant/${body.data.confirmationId}/confirm`, {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
     });
     expect(confirm.ok).toBe(false);
     expect(requests.length).toBe(before);
-    const state: any = await (await fetch(`${denied.url}/api/v1/state`)).json();
+    const state: any = await (await authenticatedFetch(`${denied.url}/api/v1/state`)).json();
     expect(state.data.servers.some((server: any) => server.id === 'denied-metadata')).toBe(false);
   } finally { await new Promise<void>(resolve => metadata.close(() => resolve())); }
 });
@@ -1299,7 +1299,7 @@ networkTest('Registry MCPB hash mismatch fails confirmation without registering 
   try {
     const artifactUrl = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}/fixture.mcpb`;
     const g = await gateway({ TOOLBOX_MCP_REGISTRY_ALLOW_PRIVATE: 'true' });
-    const preview = await fetch(`${g.url}/api/v1/import-assistant/preview`, {
+    const preview = await authenticatedFetch(`${g.url}/api/v1/import-assistant/preview`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ registryEntry: {
         name: 'registry_mcpb_mismatch',
@@ -1313,12 +1313,12 @@ networkTest('Registry MCPB hash mismatch fails confirmation without registering 
     expect(previewBody.data.preview.registryPackage.version).toBe('1.0.0');
     expect(previewBody.data.preview.registryPackage.fileSha256).toBe('0'.repeat(64));
     expect(fs.existsSync(path.join(g.dir, 'mcpb'))).toBe(false);
-    const confirmed = await fetch(`${g.url}/api/v1/import-assistant/${previewBody.data.confirmationId}/confirm`, {
+    const confirmed = await authenticatedFetch(`${g.url}/api/v1/import-assistant/${previewBody.data.confirmationId}/confirm`, {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
     });
     expect(confirmed.ok).toBe(false);
     expect(artifactHits).toBe(1);
-    const state: any = await (await fetch(`${g.url}/api/v1/state`)).json();
+    const state: any = await (await authenticatedFetch(`${g.url}/api/v1/state`)).json();
     expect(state.data.servers.some((item: any) => item.id === 'registry-mcpb-mismatch')).toBe(false);
     expect(fs.existsSync(path.join(g.dir, 'mcpb'))).toBe(false);
   } finally {
@@ -1340,7 +1340,7 @@ networkTest('Registry MCPB verifies and registers only after confirm, and reject
     const artifactUrl = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}/fixture.mcpb`;
     const hash = crypto.createHash('sha256').update(artifact).digest('hex');
     const g = await gateway({ TOOLBOX_MCP_REGISTRY_ALLOW_PRIVATE: 'true' });
-    const makePreview = (name: string, fileSha256?: string) => fetch(`${g.url}/api/v1/import-assistant/preview`, {
+    const makePreview = (name: string, fileSha256?: string) => authenticatedFetch(`${g.url}/api/v1/import-assistant/preview`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ registryEntry: {
         name,
@@ -1356,11 +1356,11 @@ networkTest('Registry MCPB verifies and registers only after confirm, and reject
     expect(matchingBody.data.preview.registryPackage.version).toBe('1.0.0');
     expect(matchingBody.data.preview.registryPackage.fileSha256).toBe(hash);
     expect(fs.existsSync(path.join(g.dir, 'mcpb'))).toBe(false);
-    const matchingConfirm = await fetch(`${g.url}/api/v1/import-assistant/${matchingBody.data.confirmationId}/confirm`, {
+    const matchingConfirm = await authenticatedFetch(`${g.url}/api/v1/import-assistant/${matchingBody.data.confirmationId}/confirm`, {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
     });
     expect(matchingConfirm.ok).toBe(true);
-    const matchingState: any = await (await fetch(`${g.url}/api/v1/state`)).json();
+    const matchingState: any = await (await authenticatedFetch(`${g.url}/api/v1/state`)).json();
     const installed = matchingState.data.servers.find((item: any) => item.id === 'registry-mcpb-matching');
     expect(Boolean(installed)).toBe(true);
     expect(installed.commandOrUrl).toBe('node');
@@ -1372,16 +1372,16 @@ networkTest('Registry MCPB verifies and registers only after confirm, and reject
     expect(missingHashPreview.ok).toBe(true);
     const missingHashBody: any = await missingHashPreview.json();
     expect(missingHashBody.data.preview.registryPackage.registryType).toBe('mcpb');
-    const missingHashConfirm = await fetch(`${g.url}/api/v1/import-assistant/${missingHashBody.data.confirmationId}/confirm`, {
+    const missingHashConfirm = await authenticatedFetch(`${g.url}/api/v1/import-assistant/${missingHashBody.data.confirmationId}/confirm`, {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
     });
     expect(missingHashConfirm.ok).toBe(false);
     expect(artifactHits).toBe(1);
-    const afterMissing: any = await (await fetch(`${g.url}/api/v1/state`)).json();
+    const afterMissing: any = await (await authenticatedFetch(`${g.url}/api/v1/state`)).json();
     expect(afterMissing.data.servers.some((item: any) => item.id === 'registry-mcpb-missing-hash')).toBe(false);
 
     const deniedGateway = await gateway();
-    const deniedPreview = await fetch(`${deniedGateway.url}/api/v1/import-assistant/preview`, {
+    const deniedPreview = await authenticatedFetch(`${deniedGateway.url}/api/v1/import-assistant/preview`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ registryEntry: {
         name: 'registry_mcpb_denied',
@@ -1390,12 +1390,12 @@ networkTest('Registry MCPB verifies and registers only after confirm, and reject
     });
     expect(deniedPreview.ok).toBe(true);
     const deniedBody: any = await deniedPreview.json();
-    const deniedConfirm = await fetch(`${deniedGateway.url}/api/v1/import-assistant/${deniedBody.data.confirmationId}/confirm`, {
+    const deniedConfirm = await authenticatedFetch(`${deniedGateway.url}/api/v1/import-assistant/${deniedBody.data.confirmationId}/confirm`, {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
     });
     expect(deniedConfirm.ok).toBe(false);
     expect(artifactHits).toBe(1);
-    const deniedState: any = await (await fetch(`${deniedGateway.url}/api/v1/state`)).json();
+    const deniedState: any = await (await authenticatedFetch(`${deniedGateway.url}/api/v1/state`)).json();
     expect(deniedState.data.servers.some((item: any) => item.id === 'registry-mcpb-denied')).toBe(false);
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()));
@@ -1419,7 +1419,7 @@ networkTest('Registry packages pin npm and PyPI launchers and fail closed for OC
       { name: 'registry-pypi-probe', pkg: { registryType: 'pypi', identifier: 'demo-mcp-server', version: '2.3.4', runtimeHint: 'npx' }, expectedCommand: 'uvx', expectedArgs: ['demo-mcp-server==2.3.4'] },
     ];
     for (const item of packages) {
-      const preview = await fetch(`${g.url}/api/v1/import-assistant/preview`, {
+      const preview = await authenticatedFetch(`${g.url}/api/v1/import-assistant/preview`, {
         method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ registryEntry: { name: item.name, version: item.pkg.version, packages: [item.pkg] } }),
       });
@@ -1429,11 +1429,11 @@ networkTest('Registry packages pin npm and PyPI launchers and fail closed for OC
       expect(previewBody.data.preview.registryPackage.identifier).toBe(item.pkg.identifier);
       expect(previewBody.data.preview.registryPackage.version).toBe(item.pkg.version);
       expect(previewBody.data.preview.commandOrUrl).toBe(item.expectedCommand);
-      const confirmed = await fetch(`${g.url}/api/v1/import-assistant/${previewBody.data.confirmationId}/confirm`, {
+      const confirmed = await authenticatedFetch(`${g.url}/api/v1/import-assistant/${previewBody.data.confirmationId}/confirm`, {
         method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
       });
       expect(confirmed.ok).toBe(true);
-      const state: any = await (await fetch(`${g.url}/api/v1/state`)).json();
+      const state: any = await (await authenticatedFetch(`${g.url}/api/v1/state`)).json();
       const server = state.data.servers.find((candidate: any) => candidate.id === item.name);
       expect(server.commandOrUrl).toBe(item.expectedCommand);
       expect(server.args).toEqual(item.expectedArgs);
@@ -1442,20 +1442,20 @@ networkTest('Registry packages pin npm and PyPI launchers and fail closed for OC
 
     for (const registryType of ['oci', 'nuget', 'cargo']) {
       const name = `registry-${registryType}-probe`;
-      const preview = await fetch(`${g.url}/api/v1/import-assistant/preview`, {
+      const preview = await authenticatedFetch(`${g.url}/api/v1/import-assistant/preview`, {
         method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ registryEntry: { name, version: '1.0.0', packages: [{ registryType, identifier: `${name}-package`, version: '1.0.0', runtimeHint: 'npx' }] } }),
       });
       expect(preview.ok).toBe(true);
       const previewBody: any = await preview.json();
       expect(previewBody.data.preview.registryPackage.registryType).toBe(registryType);
-      const confirmed = await fetch(`${g.url}/api/v1/import-assistant/${previewBody.data.confirmationId}/confirm`, {
+      const confirmed = await authenticatedFetch(`${g.url}/api/v1/import-assistant/${previewBody.data.confirmationId}/confirm`, {
         method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
       });
       expect(confirmed.ok).toBe(false);
       const error: any = await confirmed.json();
       expect(error.error.message).toContain('cannot be installed safely');
-      const state: any = await (await fetch(`${g.url}/api/v1/state`)).json();
+      const state: any = await (await authenticatedFetch(`${g.url}/api/v1/state`)).json();
       expect(state.data.servers.some((item: any) => item.id === name)).toBe(false);
     }
   } finally { await new Promise<void>(resolve => metadata.close(() => resolve())); }
@@ -1463,68 +1463,68 @@ networkTest('Registry packages pin npm and PyPI launchers and fail closed for OC
 
 networkTest('gateway still starts and accepts material import when the official Registry is unavailable', async () => {
   const g = await gateway({ TOOLBOX_MCP_REGISTRY_URL: 'https://169.254.169.254' });
-  const search = await fetch(`${g.url}/api/v1/registry/search?q=probe`);
+  const search = await authenticatedFetch(`${g.url}/api/v1/registry/search?q=probe`);
   expect(search.ok).toBe(false);
-  const preview = await fetch(`${g.url}/api/v1/import-assistant/preview`, {
+  const preview = await authenticatedFetch(`${g.url}/api/v1/import-assistant/preview`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ material: JSON.stringify({ mcpServers: { offline_registry: { command: 'node' } } }) }),
   });
   expect(preview.ok).toBe(true);
   const id = (await preview.json() as any).data.confirmationId;
-  const confirmed = await fetch(`${g.url}/api/v1/import-assistant/${id}/confirm`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+  const confirmed = await authenticatedFetch(`${g.url}/api/v1/import-assistant/${id}/confirm`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
   expect(confirmed.ok).toBe(true);
-  const state = await (await fetch(`${g.url}/api/v1/state`)).json() as any;
+  const state = await (await authenticatedFetch(`${g.url}/api/v1/state`)).json() as any;
   expect(state.data.servers.some((server: any) => server.id === 'offline-registry')).toBe(true);
 });
 
 networkTest('console update and import reject unsafe remote addresses without changing the saved endpoint', async () => {
   const g = await gateway();
-  const added = await fetch(`${g.url}/api/v1/servers`, {
+  const added = await authenticatedFetch(`${g.url}/api/v1/servers`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ name: 'safe-command', protocol: 'stdio', commandOrUrl: 'node', connectOnStart: false, defaultMode: 'lazy' }),
   });
   expect(added.ok).toBe(true);
   for (const commandOrUrl of ['http://169.254.169.254/', 'http://metadata.google.internal/', 'http://169.254.1.2/', 'http://168.63.129.16/', 'http://100.100.100.200/']) {
-    const patched = await fetch(`${g.url}/api/v1/servers/safe-command`, {
+    const patched = await authenticatedFetch(`${g.url}/api/v1/servers/safe-command`, {
       method: 'PATCH', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ protocol: 'http', commandOrUrl, allowPrivateNetwork: true }),
     });
     expect(patched.status).toBe(400);
-    const imported = await fetch(`${g.url}/api/v1/servers/import-json`, {
+    const imported = await authenticatedFetch(`${g.url}/api/v1/servers/import-json`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ rawJson: JSON.stringify({ mcpServers: { unsafe: { url: commandOrUrl, allowPrivateNetwork: true } } }) }),
     });
     expect(imported.status).toBe(400);
   }
-  const state = await (await fetch(`${g.url}/api/v1/state`)).json() as any;
+  const state = await (await authenticatedFetch(`${g.url}/api/v1/state`)).json() as any;
   expect(state.data.servers.find((server: any) => server.id === 'safe-command').commandOrUrl).toBe('node');
 });
 
 networkTest('explicit allow cannot open AWS IMDS IPv6 metadata addresses', async () => {
   const g = await gateway();
-  const added = await fetch(`${g.url}/api/v1/servers`, {
+  const added = await authenticatedFetch(`${g.url}/api/v1/servers`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ name: 'safe-command', protocol: 'stdio', commandOrUrl: 'node', connectOnStart: false, defaultMode: 'lazy' }),
   });
   expect(added.ok).toBe(true);
   for (const commandOrUrl of ['https://[fd00:ec2::254]/latest/meta-data', 'https://[FD00:0EC2:0:0:0:0:0:254]/mcp', 'http://[fd00:ec2::254]/']) {
-    const created = await fetch(`${g.url}/api/v1/servers`, {
+    const created = await authenticatedFetch(`${g.url}/api/v1/servers`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ name: 'imds-v6', protocol: 'http', commandOrUrl, allowPrivateNetwork: true, defaultMode: 'pinned' }),
     });
     expect(created.status).toBe(400);
-    const patched = await fetch(`${g.url}/api/v1/servers/safe-command`, {
+    const patched = await authenticatedFetch(`${g.url}/api/v1/servers/safe-command`, {
       method: 'PATCH', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ protocol: 'http', commandOrUrl, allowPrivateNetwork: true }),
     });
     expect(patched.status).toBe(400);
-    const imported = await fetch(`${g.url}/api/v1/servers/import-json`, {
+    const imported = await authenticatedFetch(`${g.url}/api/v1/servers/import-json`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ rawJson: JSON.stringify({ mcpServers: { 'imds-v6': { url: commandOrUrl, allowPrivateNetwork: true } } }) }),
     });
     expect(imported.status).toBe(400);
   }
-  const state = await (await fetch(`${g.url}/api/v1/state`)).json() as any;
+  const state = await (await authenticatedFetch(`${g.url}/api/v1/state`)).json() as any;
   expect(state.data.servers.find((server: any) => server.id === 'safe-command').commandOrUrl).toBe('node');
   expect(state.data.servers.some((server: any) => server.id === 'imds-v6')).toBe(false);
 });
@@ -1554,15 +1554,15 @@ networkTest('explicitly allowed HTTP and SSE downstreams list and call real tool
     const g = await gateway();
     const base = `http://127.0.0.1:${(fixture.address() as net.AddressInfo).port}`;
     for (const protocol of ['http', 'sse']) {
-      const added = await fetch(`${g.url}/api/v1/servers`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name: `remote-${protocol}`, protocol, commandOrUrl: `${base}/${protocol}`, allowPrivateNetwork: true, defaultMode: 'pinned' }) });
+      const added = await authenticatedFetch(`${g.url}/api/v1/servers`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name: `remote-${protocol}`, protocol, commandOrUrl: `${base}/${protocol}`, allowPrivateNetwork: true, defaultMode: 'pinned' }) });
       expect(added.ok).toBe(true);
       const listed = JSON.parse((await g.rpc({ jsonrpc: '2.0', id: 'list-remote', method: 'tools/list' })).text);
       expect(listed.result.tools.some((tool: any) => tool.name === `remote_${protocol}__echo`)).toBe(true);
       const called = JSON.parse((await g.rpc({ jsonrpc: '2.0', id: 'call-remote', method: 'tools/call', params: { name: `remote_${protocol}__echo`, arguments: {} } })).text);
       expect(JSON.stringify(called)).toContain('guarded-real-result');
     }
-    await fetch(`${g.url}/api/v1/servers`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name: 'redirect-probe', protocol: 'http', commandOrUrl: `${base}/redirect`, allowPrivateNetwork: true, defaultMode: 'pinned' }) });
-    const ping = await (await fetch(`${g.url}/api/v1/servers/redirect-probe/ping`, { method: 'POST' })).json() as any;
+    await authenticatedFetch(`${g.url}/api/v1/servers`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name: 'redirect-probe', protocol: 'http', commandOrUrl: `${base}/redirect`, allowPrivateNetwork: true, defaultMode: 'pinned' }) });
+    const ping = await (await authenticatedFetch(`${g.url}/api/v1/servers/redirect-probe/ping`, { method: 'POST' })).json() as any;
     expect(ping.syncOk).toBe(false);
     expect(forbiddenHits).toBe(0);
   } finally {
@@ -1573,7 +1573,7 @@ networkTest('explicitly allowed HTTP and SSE downstreams list and call real tool
 networkTest('malformed capabilities are omitted while other downstream tools survive discovery and refresh', async () => {
   const g = await gateway();
   for (const [name, fixture] of [['metadata', 'malformed-capabilities-mcp.ts'], ['legal', 'echo-mcp.ts']]) {
-    const added = await fetch(`${g.url}/api/v1/servers`, {
+    const added = await authenticatedFetch(`${g.url}/api/v1/servers`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ name, protocol: 'stdio', commandOrUrl: 'node',
         args: ['--import', 'tsx/esm', path.resolve('tests/fixtures', fixture)],
@@ -1615,7 +1615,7 @@ networkTest('malformed capabilities are omitted while other downstream tools sur
 networkTest('resource URIs keep the first service without hiding other resources or tools after refresh', async () => {
   const g = await gateway();
   for (const name of ['alpha', 'beta']) {
-    const added = await fetch(`${g.url}/api/v1/servers`, {
+    const added = await authenticatedFetch(`${g.url}/api/v1/servers`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ name, protocol: 'stdio', commandOrUrl: 'node',
         args: ['--import', 'tsx/esm', path.resolve('tests/fixtures/resource-uri-mcp.ts'), name],
@@ -1658,7 +1658,7 @@ networkTest('resource URIs keep the first service without hiding other resources
   expect(g.logs().includes('resource-uri-private-description')).toBe(false);
   expect(g.logs().includes(token)).toBe(false);
 
-  const disabled = await fetch(`${g.url}/api/v1/servers/alpha`, {
+  const disabled = await authenticatedFetch(`${g.url}/api/v1/servers/alpha`, {
     method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ enabled: false }),
   });
   expect(disabled.ok).toBe(true);
@@ -1673,7 +1673,7 @@ networkTest('resource URIs keep the first service without hiding other resources
 networkTest('resources/read forwards to the listed incumbent through both MCP HTTP routes', async () => {
   const g = await gateway();
   for (const name of ['alpha', 'beta']) {
-    const added = await fetch(`${g.url}/api/v1/servers`, {
+    const added = await authenticatedFetch(`${g.url}/api/v1/servers`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ name, protocol: 'stdio', commandOrUrl: 'node',
         args: ['--import', 'tsx/esm', path.resolve('tests/fixtures/resource-uri-mcp.ts'), name],
@@ -1741,7 +1741,7 @@ networkTest('resources/read forwards to the listed incumbent through both MCP HT
     expect((await rpc(route, 'resources/read', { uri: 'fixture://nobody/still-missing' })).error.code).toBe(-32602);
   }
 
-  const disabled = await fetch(`${g.url}/api/v1/servers/alpha`, {
+  const disabled = await authenticatedFetch(`${g.url}/api/v1/servers/alpha`, {
     method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ enabled: false }),
   });
   expect(disabled.ok).toBe(true);
@@ -1754,7 +1754,7 @@ networkTest('resources/read forwards to the listed incumbent through both MCP HT
     expect((await rpc(route, 'prompts/get', { name: 'beta__greet', arguments: { who: 'Ada' } })).result.messages[0].content.text).toBe('beta:greet:Ada');
   }
 
-  const enabled = await fetch(`${g.url}/api/v1/servers/alpha`, {
+  const enabled = await authenticatedFetch(`${g.url}/api/v1/servers/alpha`, {
     method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ enabled: true }),
   });
   expect(enabled.ok).toBe(true);
@@ -1764,7 +1764,7 @@ networkTest('resources/read forwards to the listed incumbent through both MCP HT
   persisted.servers.find((server: any) => server.id === 'alpha').state = 'quarantined';
   fs.writeFileSync(path.join(g.dir, 'state.json'), JSON.stringify(persisted));
   await g.start();
-  const state: any = await (await fetch(`${g.url}/api/v1/state`)).json();
+  const state: any = await (await authenticatedFetch(`${g.url}/api/v1/state`)).json();
   expect(state.data.servers.find((server: any) => server.id === 'alpha').state).toBe('quarantined');
   for (const route of ['/api/mcp/messages', '/api/mcp/sse']) {
     const resources = (await rpc(route, 'resources/list')).result.resources as Array<{ name: string; uri: string }>;
@@ -1779,7 +1779,7 @@ networkTest('resources/read forwards to the listed incumbent through both MCP HT
 networkTest('completion/complete follows current public identities through both MCP HTTP routes', async () => {
   const g = await gateway();
   for (const name of ['alpha', 'beta', 'gamma']) {
-    const added = await fetch(`${g.url}/api/v1/servers`, {
+    const added = await authenticatedFetch(`${g.url}/api/v1/servers`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ name, protocol: 'stdio', commandOrUrl: 'node',
         args: ['--import', 'tsx/esm', path.resolve('tests/fixtures/completion-mcp.ts'), name],
@@ -1869,7 +1869,7 @@ networkTest('completion/complete follows current public identities through both 
     }
     expect((await rpc(route, 'completion/complete', prompt('alpha__greet'))).result.completion.values[0].startsWith('alpha:')).toBe(true);
   }
-  const disabled = await fetch(`${g.url}/api/v1/servers/alpha`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ enabled: false }) });
+  const disabled = await authenticatedFetch(`${g.url}/api/v1/servers/alpha`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ enabled: false }) });
   expect(disabled.ok).toBe(true);
   expect((await rpc('/api/mcp/messages', 'completion/complete', prompt('alpha__greet'))).error.code).toBe(-32602);
   const betaTemplate = await rpc('/api/mcp/messages', 'completion/complete', { ref: { type: 'ref/resource', uri: 'fixture://tmpl/{id}' }, argument: { name: 'id', value: 'x' } });
@@ -1887,7 +1887,7 @@ networkTest('completion/complete follows current public identities through both 
 networkTest('completion routing follows the next listed template owner after quarantine reload', async () => {
   const g = await gateway();
   for (const name of ['alpha', 'beta']) {
-    const added = await fetch(`${g.url}/api/v1/servers`, {
+    const added = await authenticatedFetch(`${g.url}/api/v1/servers`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ name, protocol: 'stdio', commandOrUrl: 'node',
         args: ['--import', 'tsx/esm', path.resolve('tests/fixtures/completion-mcp.ts'), name],
@@ -1903,7 +1903,7 @@ networkTest('completion routing follows the next listed template owner after qua
   persisted.servers.find((server: any) => server.id === 'alpha').state = 'quarantined';
   fs.writeFileSync(path.join(g.dir, 'state.json'), JSON.stringify(persisted));
   await g.start();
-  const state: any = await (await fetch(`${g.url}/api/v1/state`)).json();
+  const state: any = await (await authenticatedFetch(`${g.url}/api/v1/state`)).json();
   expect(state.data.servers.find((server: any) => server.id === 'alpha').state).toBe('quarantined');
   const after = await rpc('completion/complete', { ref: { type: 'ref/resource', uri: 'fixture://tmpl/{id}' }, argument: { name: 'id', value: 'x' } });
   expect(after.result.completion.values[0].startsWith('beta:')).toBe(true);
@@ -1916,7 +1916,7 @@ networkTest('completion routing follows the next listed template owner after qua
 networkTest('resource templates list and route reads through both MCP HTTP routes', async () => {
   const g = await gateway();
   for (const name of ['alpha', 'beta']) {
-    const added = await fetch(`${g.url}/api/v1/servers`, {
+    const added = await authenticatedFetch(`${g.url}/api/v1/servers`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ name, protocol: 'stdio', commandOrUrl: 'node',
         args: ['--import', 'tsx/esm', path.resolve('tests/fixtures/resource-template-mcp.ts'), name],
@@ -1979,7 +1979,7 @@ networkTest('resource templates list and route reads through both MCP HTTP route
   expect(g.logs().includes('resource-template-private-description')).toBe(false);
   expect(g.logs().includes(token)).toBe(false);
 
-  const disabled = await fetch(`${g.url}/api/v1/servers/alpha`, {
+  const disabled = await authenticatedFetch(`${g.url}/api/v1/servers/alpha`, {
     method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ enabled: false }),
   });
   expect(disabled.ok).toBe(true);
@@ -1994,7 +1994,7 @@ networkTest('resource templates list and route reads through both MCP HTTP route
     expect((await rpc(route, 'resources/read', { uri: 'fixture://tmpl/solid' })).result.contents[0].text).toBe('beta:fixture://tmpl/solid');
   }
 
-  const enabled = await fetch(`${g.url}/api/v1/servers/alpha`, {
+  const enabled = await authenticatedFetch(`${g.url}/api/v1/servers/alpha`, {
     method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ enabled: true }),
   });
   expect(enabled.ok).toBe(true);
@@ -2004,7 +2004,7 @@ networkTest('resource templates list and route reads through both MCP HTTP route
   persisted.servers.find((server: any) => server.id === 'alpha').state = 'quarantined';
   fs.writeFileSync(path.join(g.dir, 'state.json'), JSON.stringify(persisted));
   await g.start();
-  const state: any = await (await fetch(`${g.url}/api/v1/state`)).json();
+  const state: any = await (await authenticatedFetch(`${g.url}/api/v1/state`)).json();
   expect(state.data.servers.find((server: any) => server.id === 'alpha').state).toBe('quarantined');
   for (const route of ['/api/mcp/messages', '/api/mcp/sse']) {
     const templates = await templatesAt(route);
@@ -2020,3 +2020,12 @@ networkTest('resource templates list and route reads through both MCP HTTP route
   expect(g.logs().includes('resource-template-private-description')).toBe(false);
   expect(g.logs().includes(token)).toBe(false);
 });
+
+// Keep real HTTP requests; management calls share the test gateway's local token.
+function authenticatedFetch(input: string | URL | Request, options?: RequestInit): Promise<Response> {
+  const url = new URL(input instanceof Request ? input.url : String(input));
+  if (!url.pathname.startsWith('/api/v1/')) return fetch(input, options);
+  const headers = new Headers(options?.headers);
+  for (const [name, value] of Object.entries(auth)) headers.set(name, value);
+  return fetch(input, { ...options, headers });
+}

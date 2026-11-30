@@ -91,6 +91,12 @@ export default function App() {
     };
   }, []);
 
+  useEffect(() => {
+    const requireLogin = () => setError('需要在终端运行 agent-toolbox console 打开登录链接。');
+    window.addEventListener('console-auth-required', requireLogin);
+    return () => window.removeEventListener('console-auth-required', requireLogin);
+  }, []);
+
   const loadState = useCallback(async () => {
     try {
       setError(null);
