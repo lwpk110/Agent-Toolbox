@@ -4350,6 +4350,75 @@ export class GatewayStore {
     return response.result;
   }
 
+  public async completeMcp(params: {
+    ref: Record<string, unknown>;
+    argument: Record<string, unknown>;
+    context?: Record<string, unknown>;
+  }) {
+    const ref = params.ref;
+    let server: McpServer | undefined;
+    let forwardedRef: Record<string, unknown>;
+    let identity: string;
+    if (ref.type === 'ref/prompt') {
+      const name = ref.name as string;
+      const entry = this.getPromptEntriesForMcp().find(item => item.prompt.name === name);
+      if (!entry) throw new RpcError(-32602, `Prompt is not listed: ${name}`);
+      server = entry.server;
+      identity = name;
+      forwardedRef = { ...ref, name: name.slice(this.servicePrefix(server.id).length) };
+    } else {
+      const uri = ref.uri as string;
+      const entry = this.getResourceEntriesForMcp().find(item => item.resource.uri === uri)
+        ?? this.getResourceTemplateEntriesForMcp().find(item => item.resourceTemplate.uriTemplate === uri)
+        ?? this.getResourceTemplateEntriesForMcp().find(item => uriTemplateMatches(item.resourceTemplate.uriTemplate, uri));
+      if (!entry) throw new RpcError(-32602, `Resource is not listed: ${uri}`);
+      server = entry.server;
+      identity = uri;
+      forwardedRef = { ...ref, uri };
+    }
+    const downstreamParams = { ...params, ref: forwardedRef };
+    if (server.protocol === 'stdio') {
+      let response;
+      try {
+        response = await this.downstream.complete(server, downstreamParams);
+      } catch (error) {
+        if (error instanceof RpcError && error.code === -32602 && error.message === 'Completion is not available') {
+          throw new RpcError(-32602, `Completion is not available: ${identity}`);
+        }
+        throw error;
+      }
+      if (!response || typeof response !== 'object' || !response.completion || !Array.isArray(response.completion.values)
+        || response.completion.values.some((value: unknown) => typeof value !== 'string')) {
+        throw new RpcError(-32006, 'Invalid downstream completion/complete result');
+      }
+      return { completion: {
+        values: response.completion.values.slice(0, 100),
+        ...(Object.hasOwn(response.completion, 'total') ? { total: response.completion.total } : {}),
+        ...(Object.hasOwn(response.completion, 'hasMore') ? { hasMore: response.completion.hasMore } : {}),
+      } };
+    }
+    const secrets = this.resolveServerSecrets(server);
+    if (!secrets.ok) throw new RpcError(-32004, 'Required vault secret missing');
+    let response;
+    try {
+      response = await downstreamPool.complete(server, downstreamParams, secrets.env, secrets.headers);
+    } catch (error) {
+      if (error instanceof Error && error.message === 'Completion is not available') throw new RpcError(-32602, `Completion is not available: ${identity}`);
+      if (error instanceof RpcError) throw error;
+      throw new RpcError(-32006, `Downstream ${server.id} unavailable`);
+    }
+    if (response.error) throw new RpcError(response.error.code, response.error.message);
+    const completion = response.result?.completion as Record<string, unknown> | undefined;
+    if (!completion || !Array.isArray(completion.values) || completion.values.some((value: unknown) => typeof value !== 'string')) {
+      throw new RpcError(-32006, 'Invalid downstream completion/complete result');
+    }
+    return { completion: {
+      values: (completion.values as string[]).slice(0, 100),
+      ...(Object.hasOwn(completion, 'total') ? { total: completion.total } : {}),
+      ...(Object.hasOwn(completion, 'hasMore') ? { hasMore: completion.hasMore } : {}),
+    } };
+  }
+
   public async callMcpTool(
     hostIdOrName: string,
     toolName: string,
