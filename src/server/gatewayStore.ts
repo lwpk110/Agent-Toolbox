@@ -1377,6 +1377,7 @@ export class GatewayStore {
   private sync: SyncStatus = {
     repo: 'lwpk110/Agent-Toolbox',
     branch: 'toolbox-sync',
+    secretRef: 'vault://GITHUB_SYNC_PAT',
     commitHash: '',
     ahead: 0,
     pushed: false,
@@ -1432,6 +1433,9 @@ export class GatewayStore {
     }
     else this.scheduleSave();
     this.applyOriginMigration();
+    if (this.reconcileVaultRefsFromState()) {
+      this.scheduleSave();
+    }
     const codex = this.hosts.find(h => h.id === 'codex');
     if (codex) codex.configSnippet = codexConfigSnippet();
     const antigravity = this.hosts.find(h => h.id === 'antigravity');
@@ -1477,6 +1481,9 @@ export class GatewayStore {
     if (saved.vectorHealth && typeof saved.vectorHealth === 'object') this.vectorHealth = saved.vectorHealth as VectorHealthStats;
     if (saved.sync && typeof saved.sync === 'object') {
       this.sync = saved.sync as SyncStatus;
+      if (!this.sync.secretRef) {
+        this.sync.secretRef = 'vault://GITHUB_SYNC_PAT';
+      }
       if (this.sync.repo === 'github.com/dev-team/agent-toolbox-hub' || this.sync.repo === 'dev-team/agent-toolbox-hub' || this.sync.branch === 'main') {
         this.sync.repo = 'lwpk110/Agent-Toolbox';
         this.sync.branch = 'toolbox-sync';
@@ -1535,6 +1542,99 @@ export class GatewayStore {
       event.origin ||= toolName.startsWith('toolbox__') ? 'real' : this.servers.find(server => server.tools.some(tool => tool.name === toolName))?.origin || 'real';
     }
     if (changed) this.scheduleSave();
+  }
+
+  private reconcileVaultRefsFromState(): boolean {
+    let changed = false;
+    const beforeCount = this.vaultEntries.length;
+    const syncRef = this.sync.secretRef || 'vault://GITHUB_SYNC_PAT';
+    if (!this.sync.secretRef) {
+      this.sync.secretRef = syncRef;
+      changed = true;
+    }
+    this.ensureVaultRef(syncRef, 'GitHub 同步');
+
+    const registerTokensInText = (text: string | undefined, serviceName: string) => {
+      if (!text) return;
+      for (const match of text.matchAll(/vault:\/\/([A-Z0-9_]+)/g)) {
+        this.ensureVaultRef(match[1], serviceName);
+      }
+    };
+
+    for (const server of this.servers) {
+      if (server.origin === 'demo') continue;
+      registerTokensInText(server.secretRef, server.name);
+      for (const arg of server.args || []) registerTokensInText(arg, server.name);
+
+      if (server.env) {
+        for (const [k, val] of Object.entries(server.env)) {
+          if (typeof val !== 'string') continue;
+          if (val.includes('vault://')) {
+            registerTokensInText(val, server.name);
+          } else if (
+            val.trim() === '' &&
+            /token|key|secret|password|pat|auth|credential/i.test(k)
+          ) {
+            const cleanKey = k.trim().toUpperCase().replace(/[^A-Z0-9_]/g, '_');
+            if (/^[A-Z0-9_]+$/.test(cleanKey)) {
+              server.env[k] = `vault://${cleanKey}`;
+              this.ensureVaultRef(cleanKey, server.name);
+              changed = true;
+            }
+          }
+        }
+      }
+
+      if (server.headers) {
+        for (const [h, val] of Object.entries(server.headers)) {
+          if (typeof val !== 'string') continue;
+          if (val.includes('vault://')) {
+            registerTokensInText(val, server.name);
+          } else if (
+            (val.trim() === '' || /^Bearer\s*$/i.test(val.trim())) &&
+            /authorization|token|api[-_]?key/i.test(h)
+          ) {
+            const slug = server.id.toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_|_$/g, '');
+            const cleanKey = `${slug || 'MCP'}_TOKEN`;
+            server.headers[h] = /^authorization$/i.test(h)
+              ? `Bearer vault://${cleanKey}`
+              : `vault://${cleanKey}`;
+            if (!server.secretRef) server.secretRef = `vault://${cleanKey}`;
+            this.ensureVaultRef(cleanKey, server.name);
+            changed = true;
+          }
+        }
+      }
+
+      const hasAuthHeader = Boolean(
+        server.headers && Object.keys(server.headers).some((k) => /^authorization$/i.test(k))
+      );
+      if (
+        server.protocol !== 'stdio' &&
+        !server.secretRef &&
+        !hasAuthHeader &&
+        (server.state === 'degraded' ||
+          /api\.githubcopilot\.com/i.test(server.commandOrUrl) ||
+          /401|unauthorized|403|鉴权|bearer|token/i.test(server.lastError || ''))
+      ) {
+        const slug = server.id.toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_|_$/g, '');
+        const tokenKey = `${slug || 'MCP'}_TOKEN`;
+        server.headers = {
+          ...(server.headers || {}),
+          Authorization: `Bearer vault://${tokenKey}`,
+        };
+        server.secretRef = `vault://${tokenKey}`;
+        server.state = 'degraded';
+        if (!server.lastError) {
+          server.lastError = `缺少 Vault 密钥：vault://${tokenKey}（请填写后重试连接）`;
+        }
+        this.ensureVaultRef(tokenKey, server.name);
+        changed = true;
+      }
+    }
+
+    if (this.vaultEntries.length !== beforeCount) changed = true;
+    return changed;
   }
 
   public getVisibility(): VisibilitySettings {
@@ -1732,9 +1832,15 @@ export class GatewayStore {
   }
 
   private getVaultEntriesWithRefs(): VaultEntry[] {
+    const syncRef = this.sync.secretRef || 'vault://GITHUB_SYNC_PAT';
+    const visibleServers = this.servers.filter(
+      (server) =>
+        this.isOriginVisible(server.origin) &&
+        (server.origin !== 'fixture' || this.visibility.showFixtures)
+    );
     return this.vaultEntries.map((v) => {
       const refToken = `vault://${v.key}`;
-      const refs = this.servers
+      const refs = visibleServers
         .filter((s) => {
           if (s.secretRef === refToken) return true;
           if (s.args?.some((a) => a.includes(refToken))) return true;
@@ -1743,11 +1849,19 @@ export class GatewayStore {
           return false;
         })
         .map((s) => s.name);
+      if (syncRef === refToken) {
+        refs.push('GitHub 同步');
+      }
       return {
         ...v,
-        referencedBy: refs.length > 0 ? refs : v.serviceName && v.serviceName !== '未绑定' ? [v.serviceName] : [],
+        referencedBy:
+          refs.length > 0
+            ? refs
+            : v.serviceName && v.serviceName !== '未绑定' && this.isOriginVisible(v.origin)
+            ? [v.serviceName]
+            : [],
       };
-    });
+    }).sort((a, b) => Number(a.configured) - Number(b.configured));
   }
 
   public getKnowledgeAnalytics(): KnowledgeAnalytics {
@@ -1835,7 +1949,11 @@ export class GatewayStore {
     const docs = this.docs.filter(doc => this.isOriginVisible(doc.origin));
     const memories = this.memories.filter(memory => this.isOriginVisible(memory.origin));
     const auditLogs = this.auditLogs.filter(event => this.isOriginVisible(event.origin));
-    const vault = this.getVaultEntriesWithRefs().filter(entry => this.isOriginVisible(entry.origin));
+    const vault = this.getVaultEntriesWithRefs().filter(
+      (entry) =>
+        this.isOriginVisible(entry.origin) ||
+        (entry.referencedBy && entry.referencedBy.length > 0)
+    );
     const metrics = this.getMetrics(servers, skills, quarantines, vault);
     return {
       visibility: this.getVisibility(),
@@ -1948,7 +2066,15 @@ export class GatewayStore {
     if (!/^[A-Z0-9_]+$/.test(cleanKey)) {
       return { error: `Vault 密钥名「${rawKey}」仅允许大写字母、数字和下划线。` };
     }
-    if (!this.vaultEntries.some((v) => v.key === cleanKey)) {
+    const existing = this.vaultEntries.find((v) => v.key === cleanKey);
+    if (existing) {
+      existing.origin = 'real';
+      if (serviceName && (!existing.serviceName || existing.serviceName === '未绑定')) {
+        existing.serviceName = serviceName;
+      }
+      return { ref: `vault://${cleanKey}` };
+    }
+    if (!existing) {
       this.vaultEntries.push({
         origin: 'real',
         key: cleanKey,
@@ -2985,6 +3111,7 @@ export class GatewayStore {
 
     const existing = this.vaultEntries.find((v) => v.key === cleanKey);
     if (existing) {
+      existing.origin = 'real';
       existing.maskedValue = masked;
       existing.configured = true;
       existing.updatedAt = now;
@@ -3010,15 +3137,36 @@ export class GatewayStore {
     return { entry: created };
   }
 
-  public deleteVaultSecret(key: string): { ok: boolean; error?: string } {
+  public deleteVaultSecret(key: string): { ok: boolean; mode?: 'cleared' | 'deleted'; error?: string } {
     const cleanKey = key.trim().toUpperCase();
-    const exists = this.vaultEntries.some((v) => v.key === cleanKey);
-    if (!exists) return { ok: false, error: '未找到指定密钥。' };
-    this.vaultEntries = this.vaultEntries.filter((v) => v.key !== cleanKey);
+    const entry = this.vaultEntries.find((v) => v.key === cleanKey);
+    if (!entry) return { ok: false, error: '未找到指定密钥。' };
+
+    const refToken = `vault://${cleanKey}`;
+    const isReferencedByServer = this.servers.some((s) => {
+      if (!this.isOriginVisible(s.origin)) return false;
+      if (s.secretRef === refToken) return true;
+      if (s.args?.some((a) => a.includes(refToken))) return true;
+      if (s.env && Object.values(s.env).some((val) => val.includes(refToken))) return true;
+      if (s.headers && Object.values(s.headers).some((val) => val.includes(refToken))) return true;
+      return false;
+    });
+    const isReferencedBySync = (this.sync.secretRef || 'vault://GITHUB_SYNC_PAT') === refToken;
+
     this.encryptedSecrets.delete(cleanKey);
+    if (isReferencedByServer || isReferencedBySync) {
+      entry.maskedValue = '';
+      entry.configured = false;
+      entry.updatedAt = '';
+      this.markDirty();
+      this.emitEvent('vault.updated', { key: cleanKey });
+      return { ok: true, mode: 'cleared' };
+    }
+
+    this.vaultEntries = this.vaultEntries.filter((v) => v.key !== cleanKey);
     this.markDirty();
     this.emitEvent('vault.deleted', { key: cleanKey });
-    return { ok: true };
+    return { ok: true, mode: 'deleted' };
   }
 
   public redactSensitiveText(raw: string): string {
@@ -3042,7 +3190,7 @@ export class GatewayStore {
     return output;
   }
 
-  public updateSyncConfig(input: { repo?: string; branch?: string }): SyncStatus {
+  public updateSyncConfig(input: { repo?: string; branch?: string; secretRef?: string }): SyncStatus {
     if (typeof input.repo === 'string' && input.repo.trim()) {
       const repo = input.repo.trim().replace(/^https:\/\/github\.com\//, '').replace(/\.git$/, '');
       if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) throw new RpcError(-32602, 'Repository must use owner/repository format.');
@@ -3053,14 +3201,28 @@ export class GatewayStore {
       if (branch === 'main' || !/^[A-Za-z0-9._/-]{1,60}$/.test(branch) || branch.includes('..')) throw new RpcError(-32602, 'GitHub sync requires a valid dedicated branch, not main.');
       this.sync.branch = branch;
     }
+    if (typeof input.secretRef === 'string') {
+      const trimmed = input.secretRef.trim();
+      if (trimmed) {
+        const checked = this.ensureVaultRef(trimmed, 'GitHub 同步');
+        if (checked.error || !checked.ref) {
+          throw new RpcError(-32602, checked.error || '无效的 Vault 密钥引用。');
+        }
+        this.sync.secretRef = checked.ref;
+      } else {
+        this.sync.secretRef = 'vault://GITHUB_SYNC_PAT';
+      }
+    }
     this.markDirty();
     this.emitEvent('sync.config_updated', this.sync);
     return this.sync;
   }
 
   private githubSyncToken(): string {
-    const key = this.encryptedSecrets.get('GITHUB_SYNC_PAT');
-    if (!key) throw new Error('Vault secret GITHUB_SYNC_PAT is missing.');
+    const rawRef = this.sync.secretRef || 'vault://GITHUB_SYNC_PAT';
+    const keyName = rawRef.replace(/^vault:\/\//, '').trim().toUpperCase() || 'GITHUB_SYNC_PAT';
+    const key = this.encryptedSecrets.get(keyName);
+    if (!key) throw new Error(`Vault secret ${keyName} is missing.`);
     return decryptSecret(key, this.persistence.vaultKey);
   }
 
@@ -3254,6 +3416,10 @@ export class GatewayStore {
           const resourceTemplates = await this.downstream.listResourceTemplates(server);
           const prompts = await this.downstream.listPrompts(server);
           this.acceptDiscoveredMetadata(server, resources, prompts, resourceTemplates);
+          if (server.state !== 'quarantined') {
+            server.state = server.enabled ? 'ok' : 'offline';
+          }
+          server.lastError = undefined;
         } else {
           const synced = await this.syncRealServer(server.id);
           if (!synced.ok) throw new Error(synced.error || 'Remote MCP sync failed');
@@ -3261,7 +3427,8 @@ export class GatewayStore {
         this.scheduleSave();
       } catch (error) {
         console.error(`[mcp] ${server.id}: ${String(error)}`);
-        if (server.state !== 'quarantined') server.state = 'offline';
+        server.lastError = this.redactSensitiveText((error as Error)?.message || String(error)).slice(0, 260);
+        if (server.state !== 'quarantined' && server.state !== 'degraded') server.state = 'offline';
       }
     }
   }
@@ -4034,12 +4201,14 @@ export class GatewayStore {
 
     const secrets = this.resolveServerSecrets(server);
     if (!secrets.ok) {
+      const msg = `缺少 Vault 密钥：${secrets.missingKeys.join(', ')}`;
       server.state = 'degraded';
+      server.lastError = msg;
       this.emitEvent('server.updated', { serverId: server.id });
       return {
         ok: false,
         server,
-        error: `缺少 Vault 密钥：${secrets.missingKeys.join(', ')}`,
+        error: msg,
       };
     }
 
@@ -4106,6 +4275,7 @@ export class GatewayStore {
         this.emitEvent('quarantine.detected', { serverId: server.id });
       } else {
         server.state = server.enabled ? 'ok' : 'offline';
+        server.lastError = undefined;
         server.fingerprint = computeCanonicalSha256(nextTools.map((t) => t.fingerprint));
         this.emitEvent('server.updated', { serverId: server.id });
       }
@@ -4118,12 +4288,37 @@ export class GatewayStore {
         quarantined: Boolean(quarantinedTool),
       };
     } catch (err) {
-      server.state = 'degraded';
+      let msg = this.redactSensitiveText(err instanceof Error ? err.message : String(err)).slice(0, 260);
+      const hasAuthHeader = Boolean(
+        server.headers && Object.keys(server.headers).some((k) => /^authorization$/i.test(k))
+      );
+      if (
+        server.protocol !== 'stdio' &&
+        !server.secretRef &&
+        !hasAuthHeader &&
+        /401|unauthorized|403|forbidden|authentication|bearer/i.test(msg)
+      ) {
+        const slug = server.id.toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_|_$/g, '');
+        const tokenKey = `${slug || 'MCP'}_TOKEN`;
+        server.headers = {
+          ...(server.headers || {}),
+          Authorization: `Bearer vault://${tokenKey}`,
+        };
+        server.secretRef = `vault://${tokenKey}`;
+        this.ensureVaultRef(tokenKey, server.name);
+        server.state = 'degraded';
+        msg = `缺少 Vault 密钥：vault://${tokenKey}（远程服务需要鉴权）`;
+        server.lastError = msg;
+        this.scheduleSave();
+      } else {
+        server.state = 'offline';
+        server.lastError = msg;
+      }
       this.emitEvent('server.updated', { serverId: server.id });
       return {
         ok: false,
         server,
-        error: err instanceof Error ? err.message : String(err),
+        error: msg,
       };
     }
   }

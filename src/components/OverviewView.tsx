@@ -15,7 +15,7 @@ import { ModalDialog } from './ModalDialog';
 
 interface OverviewViewProps {
   state: GatewayStateSnapshot;
-  onNavigate: (view: 'gateway' | 'skills' | 'kb' | 'sync' | 'sandbox') => void;
+  onNavigate: (view: 'gateway' | 'skills' | 'kb' | 'vault' | 'sync' | 'sandbox') => void;
   onToggleMiddleware: (rule: MiddlewareRule, nextEnabled: boolean) => Promise<void>;
   onUpdateMiddlewareConfig: (
     id: MiddlewareId,
@@ -226,7 +226,7 @@ export function OverviewView({
               {missingKeys.map((m) => m.key).join('、')} 缺失，对应服务暂时无法调用。
             </span>
           </div>
-          <button type="button" className="btn" onClick={() => onNavigate('sync')}>
+          <button type="button" className="btn" onClick={() => onNavigate('vault')}>
             <span>去填写</span>
           </button>
         </div>

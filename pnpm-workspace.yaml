@@ -1,4 +1,5 @@
 allowBuilds:
   '@google/genai': true
+  bun: false
   esbuild: true
   protobufjs: true

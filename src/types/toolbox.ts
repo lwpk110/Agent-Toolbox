@@ -115,6 +115,7 @@ export interface McpServer {
   enabled: boolean;
   latencyMs: number;
   state: ServerState;
+  lastError?: string;
   fingerprint: string;
   secretRef?: string;
   origin?: DataOrigin;
@@ -311,6 +312,7 @@ export interface GatewaySummaryMetrics {
 export interface SyncStatus {
   repo: string;
   branch: string;
+  secretRef?: string;
   commitHash: string;
   ahead: number;
   pushed: boolean;

@@ -15,16 +15,19 @@ import { GatewayView } from './components/GatewayView';
 import { ImportAssistant } from './components/ImportAssistant';
 import { SkillsView } from './components/SkillsView';
 import { KnowledgeView } from './components/KnowledgeView';
+import { VaultView } from './components/VaultView';
 import { SyncVaultView } from './components/SyncVaultView';
 import { SandboxDocsView } from './components/SandboxDocsView';
+import { ConsoleLoginView } from './components/ConsoleLoginView';
 
-type ViewId = 'home' | 'gateway' | 'skills' | 'kb' | 'sync' | 'sandbox';
+type ViewId = 'home' | 'gateway' | 'skills' | 'kb' | 'vault' | 'sync' | 'sandbox';
 
 const VIEWS: Array<{ id: Exclude<ViewId, 'sync'>; name: string; ic: ProtoIconName }> = [
   { id: 'home', name: '总览', ic: 'home' },
   { id: 'gateway', name: 'MCP 网关与安全', ic: 'server' },
   { id: 'skills', name: 'Skill 中心', ic: 'puzzle' },
   { id: 'kb', name: '知识库 RAG', ic: 'book' },
+  { id: 'vault', name: '密钥管理', ic: 'key' },
   { id: 'sandbox', name: 'JSON-RPC 沙箱与报告', ic: 'terminal' },
 ];
 
@@ -33,6 +36,7 @@ export default function App() {
   const [sandboxTab, setSandboxTab] = useState<'sim' | 'report'>('sim');
   const [state, setState] = useState<GatewayStateSnapshot | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
+  const [authRequired, setAuthRequired] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [activeAnchor, setActiveAnchor] = useState<string>('h-alert');
   const [toastMsg, setToastMsg] = useState<string | null>(null);
@@ -66,11 +70,16 @@ export default function App() {
             ['k-search', '统一检索'],
             ['k-pool', '知识库与 Memory'],
           ];
+        case 'vault':
+          return [
+            ['v-alert', '缺失提醒'],
+            ['v-list', '密钥保险箱'],
+          ];
         case 'sync':
           return [
             ['y-check', '同步前检查'],
             ['y-files', '变更内容'],
-            ['y-vault', 'Vault'],
+            ['y-auth', '同步凭据'],
           ];
         case 'sandbox':
           return [['x-main', sandboxTab === 'sim' ? 'JSON-RPC 沙箱' : '报告正文']];
@@ -92,7 +101,11 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    const requireLogin = () => setError('需要在终端运行 agent-toolbox console 打开登录链接。');
+    const requireLogin = () => {
+      setAuthRequired(true);
+      setState(null);
+      setError(null);
+    };
     window.addEventListener('console-auth-required', requireLogin);
     return () => window.removeEventListener('console-auth-required', requireLogin);
   }, []);
@@ -101,6 +114,7 @@ export default function App() {
     try {
       setError(null);
       const data = await api.getState();
+      setAuthRequired(false);
       setState(data);
     } catch (err) {
       setError(err instanceof Error ? err.message : '无法连接本地网关服务');
@@ -113,7 +127,10 @@ export default function App() {
     loadState();
   }, [loadState]);
 
+  const isAuthenticated = Boolean(state) && !authRequired;
+
   useEffect(() => {
+    if (!isAuthenticated) return;
     const es = new EventSource('/api/v1/events');
     const refresh = () => {
       api
@@ -153,7 +170,7 @@ export default function App() {
     ];
     eventNames.forEach((ev) => es.addEventListener(ev, refresh));
     return () => es.close();
-  }, []);
+  }, [isAuthenticated]);
 
   const navigate = (next: ViewId) => {
     setView(next);
@@ -329,10 +346,14 @@ export default function App() {
   };
 
   const handlePingServer = async (serverId: string, serverName: string) => {
-    const next = await api.pingServer(serverId);
-    setState(next);
-    const updated = next.servers.find((s) => s.id === serverId);
-    showToast(`Ping ${serverName}：${updated?.latencyMs ?? '--'}ms`);
+    const res = await api.pingServer(serverId);
+    setState(res.data);
+    const updated = res.data.servers.find((s) => s.id === serverId);
+    if (res.syncOk === false) {
+      showToast(`同步 ${serverName} 失败：${res.syncError || updated?.lastError || '请检查配置与鉴权'}`);
+      return;
+    }
+    showToast(`已同步 ${serverName}：${res.discoveredCount ?? updated?.tools.length ?? 0} 个工具 (${updated?.latencyMs ?? '--'}ms)`);
   };
 
   const handleResolveHitl = async (approvalId: string, decision: 'approve' | 'reject') => {
@@ -472,15 +493,23 @@ export default function App() {
   };
 
   const handleDeleteVaultKey = async (key: string) => {
-    const next = await api.deleteVaultSecret(key);
-    setState(next);
-    showToast(`已删除密钥：vault://${key}`);
+    const res = await api.deleteVaultSecret(key);
+    setState(res.data);
+    showToast(
+      res.mode === 'cleared'
+        ? `已清空密文：vault://${key}（引用绑定已保留为待填写）`
+        : `已删除密钥：vault://${key}`
+    );
   };
 
-  const handleUpdateSyncConfig = async (repo: string, branch: string) => {
-    const next = await api.updateSyncConfig(repo, branch);
+  const handleUpdateSyncConfig = async (repo?: string, branch?: string, secretRef?: string) => {
+    const next = await api.updateSyncConfig(repo, branch, secretRef);
     setState(next);
-    showToast(`已更新同步仓库：${repo} · ${branch}`);
+    if (secretRef) {
+      showToast(`GitHub 同步已切换使用 ${secretRef}`);
+    } else {
+      showToast(`已更新同步仓库：${next.sync.repo} · ${next.sync.branch}`);
+    }
   };
 
   const handlePull = async () => {
@@ -520,7 +549,36 @@ export default function App() {
   };
 
   const quarantinedCount = state?.metrics.quarantinedCount || 0;
+  const missingVaultCount = state?.metrics.missingVaultKeys || 0;
   const sections = getSections(view);
+
+  if (authRequired) {
+    return (
+      <>
+        <header className="top">
+          <div className="brand" aria-label="Agent-Toolbox">
+            <ProtoIcon name="brand" />
+            <span>Agent-Toolbox</span>
+          </div>
+        </header>
+        <ConsoleLoginView
+          onLoggedIn={async () => {
+            setLoading(true);
+            await loadState();
+          }}
+          onCopy={handleCopy}
+        />
+        <div className={`toast${toastMsg ? ' show' : ''}`} id="toast" role="status" aria-live="polite">
+          {toastMsg && (
+            <>
+              <ProtoIcon name="ok" />
+              <span>{toastMsg}</span>
+            </>
+          )}
+        </div>
+      </>
+    );
+  }
 
   return (
     <>
@@ -550,6 +608,11 @@ export default function App() {
                 {v.id === 'gateway' && quarantinedCount > 0 && (
                   <span className="count" aria-label={`${quarantinedCount} 项待处理`}>
                     {quarantinedCount}
+                  </span>
+                )}
+                {v.id === 'vault' && missingVaultCount > 0 && (
+                  <span className="count" aria-label={`${missingVaultCount} 个密钥待填写`}>
+                    {missingVaultCount}
                   </span>
                 )}
               </button>
@@ -680,7 +743,12 @@ export default function App() {
             />
           ) : view === 'gateway' ? (
             <>
-            <ImportAssistant onState={setState} />
+            <ImportAssistant
+              state={state}
+              onState={setState}
+              onSetVaultKey={handleSetVaultKey}
+              onNavigateVault={() => navigate('vault')}
+            />
             <GatewayView
               state={state}
               onUpdateTool={handleUpdateTool}
@@ -693,8 +761,18 @@ export default function App() {
               onSetServerToolsMode={handleSetServerToolsMode}
               onPingServer={handlePingServer}
               onResolveHitl={handleResolveHitl}
+              onSetVaultKey={handleSetVaultKey}
+              onNavigateVault={() => navigate('vault')}
             />
             </>
+          ) : view === 'vault' ? (
+            <VaultView
+              state={state}
+              onSetVaultKey={handleSetVaultKey}
+              onDeleteVaultKey={handleDeleteVaultKey}
+              onNavigate={navigate}
+              onCopy={handleCopy}
+            />
           ) : view === 'skills' ? (
             <SkillsView
               state={state}
@@ -728,10 +806,10 @@ export default function App() {
             <SyncVaultView
               state={state}
               onSetVaultKey={handleSetVaultKey}
-              onDeleteVaultKey={handleDeleteVaultKey}
               onUpdateSyncConfig={handleUpdateSyncConfig}
               onPull={handlePull}
               onPush={handlePush}
+              onNavigateVault={() => navigate('vault')}
               onToast={showToast}
             />
           ) : (

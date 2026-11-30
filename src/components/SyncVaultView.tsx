@@ -1,26 +1,27 @@
 import { useState, type CSSProperties } from 'react';
-import type { GatewayStateSnapshot, VaultEntry } from '../types/toolbox';
+import type { GatewayStateSnapshot } from '../types/toolbox';
 import { ProtoIcon } from './ProtoIcon';
 import { ProtoSeg, ProtoStatus, ProtoTip } from './ProtoPrimitives';
 import { ModalDialog } from './ModalDialog';
+import { VaultKeyModal } from './VaultKeyModal';
 
 interface SyncVaultViewProps {
   state: GatewayStateSnapshot;
   onSetVaultKey: (key: string, value: string, serviceName?: string) => Promise<void>;
-  onDeleteVaultKey: (key: string) => Promise<void>;
-  onUpdateSyncConfig: (repo: string, branch: string) => Promise<void>;
+  onUpdateSyncConfig: (repo?: string, branch?: string, secretRef?: string) => Promise<void>;
   onPull: () => Promise<void>;
   onPush: (commitMessage?: string) => Promise<void>;
+  onNavigateVault: () => void;
   onToast: (msg: string) => void;
 }
 
 export function SyncVaultView({
   state,
   onSetVaultKey,
-  onDeleteVaultKey,
   onUpdateSyncConfig,
   onPull,
   onPush,
+  onNavigateVault,
   onToast,
 }: SyncVaultViewProps) {
   const [gitTab, setGitTab] = useState<'manifest' | 'lock' | 'diff'>('manifest');
@@ -30,66 +31,11 @@ export function SyncVaultView({
     defaultSvc?: string;
     isRotate?: boolean;
   } | null>(null);
-  const [delKeyTarget, setDelKeyTarget] = useState<VaultEntry | null>(null);
   const [repoModalOpen, setRepoModalOpen] = useState(false);
   const [repoInput, setRepoInput] = useState(state.sync.repo);
   const [branchInput, setBranchInput] = useState(state.sync.branch);
-
-  const [keyName, setKeyName] = useState('');
-  const [keyVal, setKeyVal] = useState('');
-  const [nameErr, setNameErr] = useState('');
-  const [valErr, setValErr] = useState('');
   const [busy, setBusy] = useState(false);
   const [infoTip, setInfoTip] = useState<{ title: string; body: string } | null>(null);
-
-  const openKeyDialog = (prefillKey: string | null, defaultSvc?: string, isRotate?: boolean) => {
-    setKeyModal({ prefillKey, defaultSvc, isRotate });
-    setKeyName(prefillKey || '');
-    setKeyVal('');
-    setNameErr('');
-    setValErr('');
-  };
-
-  const handleSaveKey = async () => {
-    const isNew = !keyModal?.prefillKey;
-    const finalName = (keyModal?.prefillKey || keyName).trim();
-    let ok = true;
-
-    if (isNew) {
-      if (!finalName) {
-        setNameErr('请填写密钥名称。');
-        ok = false;
-      } else if (!/^[A-Z0-9_]+$/.test(finalName)) {
-        setNameErr('名称里有不支持的字符，请只用大写字母、数字和下划线。');
-        ok = false;
-      } else if (state.vault.some((v) => v.key === finalName)) {
-        setNameErr('这个名称已经存在，请直接点击该条目右侧的「轮换」更新。');
-        ok = false;
-      } else {
-        setNameErr('');
-      }
-    }
-
-    const trimmedVal = keyVal.trim();
-    if (trimmedVal.length < 8) {
-      setValErr('密钥值太短，至少需要 8 个字符。请粘贴完整的密钥。');
-      ok = false;
-    } else {
-      setValErr('');
-    }
-
-    if (!ok) return;
-
-    setBusy(true);
-    try {
-      await onSetVaultKey(finalName, trimmedVal, keyModal?.defaultSvc || undefined);
-      setKeyModal(null);
-    } catch (err) {
-      setValErr(err instanceof Error ? err.message : '保存失败');
-    } finally {
-      setBusy(false);
-    }
-  };
 
   const handleExportManifest = () => {
     const filename = gitTab === 'lock' ? 'toolbox.lock.json' : 'toolbox.manifest.json';
@@ -107,8 +53,14 @@ export function SyncVaultView({
     onToast(`已导出 ${filename}`);
   };
 
+  const currentSyncRef = state.sync.secretRef || 'vault://GITHUB_SYNC_PAT';
+  const currentSyncKeyName = currentSyncRef.replace(/^vault:\/\//, '').toUpperCase();
+  const currentSyncEntry = state.vault.find((v) => v.key === currentSyncKeyName);
+  const selectableVaultKeys = Array.from(
+    new Set([currentSyncKeyName, ...state.vault.map((v) => v.key)])
+  );
+
   const canPush = state.preflight.ready && !state.sync.pushed;
-  const isNewKey = !keyModal?.prefillKey;
   const changedLinesCount = state.preflight.diffLines.filter((d) => d.kind !== 'ctx').length;
 
   return (
@@ -116,10 +68,14 @@ export function SyncVaultView({
       <div className="page-h">
         <div className="od-fill">
           <h1 tabIndex={-1} id="pageTitle">
-            GitHub 同步与密钥
+            同步至 GitHub
           </h1>
           <p className="lead">
-            把脱敏配置与指纹锁备份到 GitHub，换电脑时一键恢复。真实密钥经 AES-256-GCM 加密只留在本机。
+            把脱敏配置与指纹锁备份到 GitHub，换电脑时一键恢复。真实密钥保留在本机{' '}
+            <button type="button" className="btn link" onClick={onNavigateVault}>
+              密钥管理 (Vault)
+            </button>{' '}
+            中。
           </p>
         </div>
         <div className="acts">
@@ -179,7 +135,7 @@ export function SyncVaultView({
                 <p className="muted small">
                   {state.sync.pushed
                     ? `最近提交：${state.sync.lastCommitMessage || '已同步'}（@${state.sync.commitHash}）。`
-                    : `本地比 GitHub 多 ${state.sync.ahead} 处改动（基准 @${state.sync.commitHash}）。`}
+                    : `本地比 GitHub 多 ${state.sync.ahead} 处改动（基准 @${state.sync.commitHash || '初始'}）。`}
                 </p>
                 <ProtoSeg
                   label="选择文件"
@@ -270,174 +226,139 @@ export function SyncVaultView({
           </section>
         </div>
 
-        {/* Right: Vault */}
-        <section className="box" id="y-vault">
+        {/* Right: GitHub Sync Vault Credential Binding */}
+        <section className="box" id="y-auth">
           <div className="box-h">
             <h2>
-              Vault
+              GitHub 同步凭据
               <ProtoTip
-                label="Vault"
-                text="真实的密码和 Token 经本地 AES-256-GCM 加密保存。同步到 GitHub 的只是 vault://名字 这样的引用，永远不会泄露明文。"
+                label="Vault 凭据"
+                text="推送和拉取 GitHub 同步分支时使用的 PAT。你可以直接从本地 Vault 密钥管理中选取任意已有密钥（如共用 GITHUB_PERSONAL_TOKEN），或新建一条专用于同步的密钥。"
                 onOpen={setInfoTip}
               />
             </h2>
-            <span className="hint">{state.vault.length} 项凭据</span>
+            <button type="button" className="btn sm" onClick={onNavigateVault}>
+              <span>管理全部密钥</span>
+            </button>
           </div>
-          <div className="box-b flush">
-            {state.vault.map((v) => (
-              <div key={v.key} className="list-row">
+          <div className="box-b">
+            <div className="od-stack" style={{ '--od-gap': '12px' } as CSSProperties}>
+              <div className="field">
+                <label htmlFor="syncSecretSelect">选用 Vault 密钥引用</label>
+                <select
+                  id="syncSecretSelect"
+                  className="input mono"
+                  value={currentSyncKeyName}
+                  disabled={busy}
+                  onChange={async (e) => {
+                    const nextKey = e.target.value;
+                    setBusy(true);
+                    try {
+                      await onUpdateSyncConfig(undefined, undefined, `vault://${nextKey}`);
+                    } finally {
+                      setBusy(false);
+                    }
+                  }}
+                >
+                  {selectableVaultKeys.map((k) => {
+                    const entry = state.vault.find((v) => v.key === k);
+                    return (
+                      <option key={k} value={k}>
+                        vault://{k} {entry?.configured ? `(${entry.maskedValue})` : '(待填写)'}
+                      </option>
+                    );
+                  })}
+                </select>
+                <span className="help">
+                  更换引用后立即生效，无需重复填写明文密码。
+                </span>
+              </div>
+
+              <div
+                className="list-row"
+                style={{ border: '1px solid var(--line)', borderRadius: 'var(--r)', padding: '10px 12px' }}
+              >
                 <div className="od-fill">
-                  <div className="od-row" style={{ '--od-gap': '6px', flexWrap: 'wrap' } as CSSProperties}>
-                    <span className="mono small" style={{ fontWeight: 600 }}>
-                      vault://{v.key}
-                    </span>
-                    {v.referencedBy &&
-                      v.referencedBy.map((srv) => (
-                        <span key={srv} className="tag info">
-                          {srv}
-                        </span>
-                      ))}
+                  <div className="mono small" style={{ fontWeight: 600 }}>
+                    {currentSyncRef}
                   </div>
                   <div className="small muted" style={{ marginTop: '2px' }}>
-                    {v.configured ? (
+                    {currentSyncEntry?.configured ? (
                       <>
-                        已加密存储 · <span className="mono">{v.maskedValue}</span>
+                        已就绪 · <span className="mono">{currentSyncEntry.maskedValue}</span>
                       </>
                     ) : (
-                      <>待填写 · 用于 {v.serviceName}</>
+                      '尚未填写密钥值，填写后即可推送/拉取 GitHub'
                     )}
                   </div>
                 </div>
-                {v.configured ? (
+                {currentSyncEntry?.configured ? (
                   <span className="od-row" style={{ '--od-gap': '6px' } as CSSProperties}>
                     <ProtoStatus kind="ok" text="已就绪" />
                     <button
                       type="button"
                       className="btn sm"
-                      onClick={() => openKeyDialog(v.key, v.serviceName, true)}
+                      onClick={() =>
+                        setKeyModal({
+                          prefillKey: currentSyncKeyName,
+                          defaultSvc: 'GitHub 同步',
+                          isRotate: true,
+                        })
+                      }
                     >
                       <span>轮换</span>
                     </button>
-                    <button
-                      type="button"
-                      className="btn sm danger"
-                      onClick={() => setDelKeyTarget(v)}
-                    >
-                      <span>删除</span>
-                    </button>
                   </span>
                 ) : (
-                  <span className="od-row" style={{ '--od-gap': '8px' } as CSSProperties}>
+                  <span className="od-row" style={{ '--od-gap': '6px' } as CSSProperties}>
                     <ProtoStatus kind="warn" text="缺失" />
                     <button
                       type="button"
                       className="btn sm pri"
-                      onClick={() => openKeyDialog(v.key, v.serviceName)}
+                      onClick={() =>
+                        setKeyModal({
+                          prefillKey: currentSyncKeyName,
+                          defaultSvc: 'GitHub 同步',
+                        })
+                      }
                     >
                       <span>填写</span>
                     </button>
                   </span>
                 )}
               </div>
-            ))}
+            </div>
           </div>
-          <div className="box-f">
-            <button type="button" className="btn" onClick={() => openKeyDialog(null)}>
+          <div className="box-f" style={{ justifyContent: 'space-between' }}>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => setKeyModal({ prefillKey: null, defaultSvc: 'GitHub 同步' })}
+            >
               <ProtoIcon name="plus" />
-              <span>新增密钥</span>
+              <span>新建并选用密钥</span>
+            </button>
+            <button type="button" className="btn link" onClick={onNavigateVault}>
+              <span>前往密钥管理 →</span>
             </button>
           </div>
         </section>
       </div>
 
-      {/* Vault Secret Form Dialog */}
-      <ModalDialog
+      <VaultKeyModal
         open={Boolean(keyModal)}
-        title={
-          isNewKey
-            ? '新增密钥'
-            : keyModal?.isRotate
-            ? `轮换更新 ${keyModal?.prefillKey}`
-            : `填写 ${keyModal?.prefillKey}`
-        }
-        confirmLabel={keyModal?.isRotate ? '轮换并重新加密' : '存入 Vault'}
-        busy={busy}
+        prefillKey={keyModal?.prefillKey ?? null}
+        defaultServiceName={keyModal?.defaultSvc}
+        isRotate={keyModal?.isRotate}
+        existingKeys={state.vault.map((v) => v.key)}
         onClose={() => setKeyModal(null)}
-        onConfirm={handleSaveKey}
-      >
-        {isNewKey && (
-          <div className="field">
-            <label htmlFor="kName">
-              密钥名称 <span style={{ color: 'var(--bad)' }}>*</span>
-            </label>
-            <input
-              className="input mono"
-              id="kName"
-              data-autofocus="true"
-              value={keyName}
-              onChange={(e) => setKeyName(e.target.value)}
-              placeholder="例如 OPENAI_API_KEY"
-              aria-describedby="kNameHelp kNameErr"
-              aria-invalid={nameErr ? 'true' : 'false'}
-            />
-            <span className="help" id="kNameHelp">
-              只能用大写字母、数字和下划线。
-            </span>
-            {nameErr && (
-              <span className="err" id="kNameErr">
-                {nameErr}
-              </span>
-            )}
-          </div>
-        )}
-        <div className="field">
-          <label htmlFor="kVal">
-            {keyModal?.isRotate ? '新的密钥值' : '密钥值'}{' '}
-            <span style={{ color: 'var(--bad)' }}>*</span>
-          </label>
-          <input
-            className="input mono"
-            id="kVal"
-            type="password"
-            data-autofocus={!isNewKey ? 'true' : undefined}
-            autoComplete="off"
-            value={keyVal}
-            onChange={(e) => setKeyVal(e.target.value)}
-            aria-describedby="kValHelp kValErr"
-            aria-invalid={valErr ? 'true' : 'false'}
-          />
-          <span className="help" id="kValHelp">
-            只保存在这台电脑上，保存后界面仅显示首尾脱敏片段。
-          </span>
-          {valErr && (
-            <span className="err" id="kValErr">
-              {valErr}
-            </span>
-          )}
-        </div>
-      </ModalDialog>
-
-      {/* Delete Vault Key Confirmation */}
-      <ModalDialog
-        open={Boolean(delKeyTarget)}
-        title={`删除密钥「vault://${delKeyTarget?.key || ''}」？`}
-        confirmLabel="确认删除"
-        danger
-        onClose={() => setDelKeyTarget(null)}
-        onConfirm={async () => {
-          if (!delKeyTarget) return;
-          await onDeleteVaultKey(delKeyTarget.key);
-          setDelKeyTarget(null);
+        onSave={async (key, value, svc) => {
+          await onSetVaultKey(key, value, svc);
+          if (!keyModal?.prefillKey) {
+            await onUpdateSyncConfig(undefined, undefined, `vault://${key}`);
+          }
         }}
-      >
-        <p>
-          删除后，依赖该凭据的 MCP Server
-          {delKeyTarget?.referencedBy?.length
-            ? `（${delKeyTarget.referencedBy.join('、')}）`
-            : ''}
-          在重新配置前将无法注入该密钥。
-        </p>
-      </ModalDialog>
+      />
 
       {/* Edit GitHub Sync Repository & Branch */}
       <ModalDialog
@@ -465,17 +386,17 @@ export function SyncVaultView({
             className="input mono"
             value={repoInput}
             onChange={(e) => setRepoInput(e.target.value)}
-            placeholder="github.com/your-org/agent-toolbox-config"
+            placeholder="owner/repo"
           />
         </div>
         <div className="field">
-          <label htmlFor="syncBranchInput">目标分支</label>
+          <label htmlFor="syncBranchInput">目标分支（非 main 专用分支）</label>
           <input
             id="syncBranchInput"
             className="input mono"
             value={branchInput}
             onChange={(e) => setBranchInput(e.target.value)}
-            placeholder="main"
+            placeholder="toolbox-sync"
           />
         </div>
       </ModalDialog>

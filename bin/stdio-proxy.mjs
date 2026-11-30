@@ -12,12 +12,38 @@ const __dirname = path.dirname(__filename);
 const WORKSPACE_ROOT = path.resolve(__dirname, '..');
 const require = createRequire(import.meta.url);
 
+function readTokenFromDotEnv() {
+  const envPath = path.join(WORKSPACE_ROOT, '.env');
+  if (!fs.existsSync(envPath)) return '';
+  try {
+    const lines = fs.readFileSync(envPath, 'utf8').split(/\r?\n/);
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const eq = trimmed.indexOf('=');
+      if (eq <= 0) continue;
+      if (trimmed.slice(0, eq).trim() === 'TOOLBOX_MCP_TOKEN') {
+        return trimmed
+          .slice(eq + 1)
+          .trim()
+          .replace(/^["'](.*)["']$/, '$1');
+      }
+    }
+  } catch {
+    return '';
+  }
+  return '';
+}
+
 // Authenticate the HTTP leg without changing the local stdio pipe protocol.
 function gatewayHeaders() {
   const directory = process.env.TOOLBOX_DATA_FILE
     ? path.dirname(path.resolve(process.env.TOOLBOX_DATA_FILE))
     : path.join(WORKSPACE_ROOT, 'data');
-  const token = process.env.TOOLBOX_MCP_TOKEN || fs.readFileSync(path.join(directory, 'mcp-token'), 'utf8').trim();
+  const token =
+    process.env.TOOLBOX_MCP_TOKEN ||
+    readTokenFromDotEnv() ||
+    fs.readFileSync(path.join(directory, 'mcp-token'), 'utf8').trim();
   return { Authorization: `Bearer ${token}` };
 }
 

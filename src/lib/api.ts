@@ -21,7 +21,7 @@ async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
   });
   const body = await res.json().catch(() => ({}));
   if (!res.ok) {
-    if (res.status === 401 && body?.error?.code === 'CONSOLE_AUTH_REQUIRED') {
+    if (res.status === 401 && body?.error?.code === 'CONSOLE_AUTH_REQUIRED' && url !== '/console/login') {
       window.dispatchEvent(new Event('console-auth-required'));
       throw new Error('需要在终端运行 agent-toolbox console 打开登录链接。');
     }
@@ -43,7 +43,14 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }).then((r) => r.data),
-  confirmImport: (confirmationId: string, approvals: { trustedCommand?: boolean; allowCustomCommand?: boolean } = {}) =>
+  confirmImport: (
+    confirmationId: string,
+    approvals: {
+      trustedCommand?: boolean;
+      allowCustomCommand?: boolean;
+      selectedOptionalEnvKeys?: string[];
+    } = {}
+  ) =>
     requestJson<{ ok: true; data: GatewayStateSnapshot }>(
       `/api/v1/import-assistant/${encodeURIComponent(confirmationId)}/confirm`,
       { method: 'POST', body: JSON.stringify(approvals) },
@@ -156,9 +163,15 @@ export const api = {
     ).then((r) => r.data),
 
   pingServer: (serverId: string) =>
-    requestJson<{ ok: true; data: GatewayStateSnapshot }>(`/api/v1/servers/${encodeURIComponent(serverId)}/ping`, {
+    requestJson<{
+      ok: true;
+      data: GatewayStateSnapshot;
+      syncOk?: boolean;
+      discoveredCount?: number;
+      syncError?: string;
+    }>(`/api/v1/servers/${encodeURIComponent(serverId)}/ping`, {
       method: 'POST',
-    }).then((r) => r.data),
+    }),
 
   updateTool: (toolName: string, patch: { mode?: ExposureMode; hitl?: boolean }) =>
     requestJson<{ ok: true; data: GatewayStateSnapshot }>(`/api/v1/tools/${encodeURIComponent(toolName)}`, {
@@ -313,14 +326,17 @@ export const api = {
     }).then((r) => r.data),
 
   deleteVaultSecret: (key: string) =>
-    requestJson<{ ok: true; data: GatewayStateSnapshot }>(`/api/v1/vault/${encodeURIComponent(key)}`, {
-      method: 'DELETE',
-    }).then((r) => r.data),
+    requestJson<{ ok: true; mode?: 'cleared' | 'deleted'; data: GatewayStateSnapshot }>(
+      `/api/v1/vault/${encodeURIComponent(key)}`,
+      {
+        method: 'DELETE',
+      }
+    ),
 
-  updateSyncConfig: (repo: string, branch: string) =>
+  updateSyncConfig: (repo?: string, branch?: string, secretRef?: string) =>
     requestJson<{ ok: true; data: GatewayStateSnapshot }>('/api/v1/sync/config', {
       method: 'PATCH',
-      body: JSON.stringify({ repo, branch }),
+      body: JSON.stringify({ repo, branch, secretRef }),
     }).then((r) => r.data),
 
   pullGitHub: () =>
@@ -395,4 +411,16 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload || {}),
     }),
+
+  loginConsole: (credential: string) =>
+    requestJson<{ ok: true; data: { authenticated: boolean } }>('/console/login', {
+      method: 'POST',
+      body: JSON.stringify({ credential }),
+    }).then((r) => r.data),
+
+  logoutConsole: () =>
+    requestJson<{ ok: true; data: { authenticated: boolean } }>('/console/logout', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }).then((r) => r.data),
 };

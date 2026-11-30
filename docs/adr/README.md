@@ -20,6 +20,7 @@
 | [ADR-010](./010-unify-mcp-lock.md) | 所有 MCP 入口统一走指纹锁 | Accepted |
 | [ADR-011](./011-sync-dedicated-branch.md) | 同步推送专用分支，不覆盖基线锁 | Accepted |
 | [ADR-012](./012-console-session-auth.md) | 控制台与 /api/v1 同源会话鉴权 | Accepted |
+| [ADR-013](./013-multi-platform-desktop-tauri.md) | 多端桌面客户端与 Web 共享架构（Rust / Tauri v2） | Accepted |
 
 ## 决策依赖关系图
 
@@ -46,6 +47,8 @@ flowchart TB
     ADR9["ADR-009<br/>知识库先词法检索"]
     ADR10["ADR-010<br/>全部入口走指纹锁"]
     ADR11["ADR-011<br/>同步到专用分支"]
+    ADR12["ADR-012<br/>控制台同源会话鉴权"]
+    ADR13["ADR-013<br/>多端桌面 (Tauri v2 / Rust)"]
 
     ADR7 -->|"约束功能取舍"| ADR1
     ADR7 -->|"约束验收标准"| ADR8
@@ -53,10 +56,11 @@ flowchart TB
     ADR4 -->|"所有入口一律执行"| ADR10
     ADR6 -->|"推送目标与基线锁"| ADR11
     ADR8 -->|"演示不得冒充真链路"| ADR3
-    ADR12["ADR-012<br/>控制台同源会话鉴权"]
-
     ADR7 -->|"本机共享令牌覆盖管理入口"| ADR12
     ADR8 -->|"真实听端口验收"| ADR12
+    ADR1 -->|"桌面托盘托管 + 无头 Daemon"| ADR13
+    ADR6 -->|"OS 钥匙串托管 Master Key"| ADR13
+    ADR7 -->|"桌面壳与 Web 共享网关接口"| ADR13
 ```
 
 ## 新增决策

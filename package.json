@@ -4,10 +4,11 @@
   "version": "0.1.0",
   "type": "module",
   "bin": {
-    "agent-toolbox": "src/cli.ts"
+    "agent-toolbox": "./src/cli/serve-stdio.ts"
   },
   "scripts": {
     "dev": "tsx server.ts",
+    "dev:noauth": "tsx server.ts --allow-unauthenticated",
     "cli": "tsx src/cli.ts",
     "build": "vite build && tsc --noEmit",
     "start": "tsx server.ts --production",
@@ -22,6 +23,7 @@
     "@tailwindcss/vite": "^4.3.3",
     "@types/dompurify": "^3.0.5",
     "@vitejs/plugin-react": "^6.1.1",
+    "bun": "^1.4.5",
     "dompurify": "^3.5.0",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
@@ -35,6 +37,7 @@
     "vite": "^8.3.0"
   },
   "devDependencies": {
+    "@types/express": "^4.17.21",
     "@types/node": "^22.14.0",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
@@ -42,10 +45,6 @@
     "esbuild": "^0.25.0",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
-    "typescript": "^7.0.2",
-    "@types/express": "^4.17.21"
-  },
-  "bin": {
-    "agent-toolbox": "./src/cli/serve-stdio.ts"
+    "typescript": "^7.0.2"
   }
 }

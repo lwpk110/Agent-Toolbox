@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import { guardedFetch, validateOutboundUrl } from './src/server/outboundUrlGuard';
 import { stdioRequiresCommandTrust, stdioRequiresCustomCommandApproval } from './src/server/stdioCommandPolicy';
 import { mcpToken } from './src/server/mcpCredentials';
@@ -148,6 +149,81 @@ app.get('/console/login', (req, res) => {
   res.setHeader('Set-Cookie', `${consoleCookieName}=${session}; HttpOnly; SameSite=Strict; Path=/`);
   res.redirect(303, '/');
 });
+app.post('/console/login', express.json({ limit: '16kb' }), (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  if (!consoleLocalRequest(req)) {
+    sendErr(res, 403, 'CONSOLE_ORIGIN_FORBIDDEN', 'Console requires a local Host and Origin');
+    return;
+  }
+  const sameOrigin = req.get('origin') !== undefined
+    ? req.get('origin') === `http://${req.get('host')}`
+    : req.get('sec-fetch-site') === 'same-origin';
+  if (!sameOrigin) {
+    sendErr(res, 403, 'CONSOLE_ORIGIN_FORBIDDEN', 'Console login requires same-origin requests');
+    return;
+  }
+  const rawInput =
+    typeof req.body?.credential === 'string'
+      ? req.body.credential
+      : typeof req.body?.token === 'string'
+      ? req.body.token
+      : typeof req.body?.code === 'string'
+      ? req.body.code
+      : '';
+  let candidate = rawInput.trim();
+  if (candidate.includes('code=')) {
+    try {
+      const parsed = new URL(candidate.startsWith('http') ? candidate : `http://127.0.0.1${candidate.startsWith('/') ? '' : '/'}${candidate}`);
+      const qCode = parsed.searchParams.get('code');
+      if (qCode) candidate = qCode.trim();
+    } catch {
+      // keep raw candidate
+    }
+  }
+  if (!candidate) {
+    sendErr(res, 401, 'CONSOLE_AUTH_REQUIRED', '请输入本地 MCP Token 或一次性登录码。');
+    return;
+  }
+  const digest = (value: string) => crypto.createHash('sha256').update(value).digest();
+  const matchesToken = crypto.timingSafeEqual(digest(candidate), digest(MCP_TOKEN));
+  let matchesCode = false;
+  if (!matchesToken) {
+    const expiry = consoleCodes.get(candidate);
+    consoleCodes.delete(candidate);
+    if (expiry && expiry > Date.now()) {
+      matchesCode = true;
+    }
+  }
+  if (!matchesToken && !matchesCode) {
+    sendErr(res, 401, 'CONSOLE_AUTH_REQUIRED', '访问凭证无效或登录码已过期，请检查 data/mcp-token 或重新生成。');
+    return;
+  }
+  const session = crypto.randomBytes(32).toString('hex');
+  consoleSessions.add(session);
+  res.setHeader('Set-Cookie', `${consoleCookieName}=${session}; HttpOnly; SameSite=Strict; Path=/`);
+  sendOk(res, { authenticated: true });
+});
+app.post('/console/logout', (req, res) => {
+  if (!consoleLocalRequest(req)) {
+    sendErr(res, 403, 'CONSOLE_ORIGIN_FORBIDDEN', 'Console requires a local Host and Origin');
+    return;
+  }
+  const sameOrigin = req.get('origin') !== undefined
+    ? req.get('origin') === `http://${req.get('host')}`
+    : req.get('sec-fetch-site') === 'same-origin';
+  if (!sameOrigin) {
+    sendErr(res, 403, 'CONSOLE_ORIGIN_FORBIDDEN', 'Console logout requires same-origin requests');
+    return;
+  }
+  const cookie = (req.get('cookie') || '')
+    .split(';')
+    .map((part) => part.trim())
+    .find((part) => part.startsWith(`${consoleCookieName}=`))
+    ?.slice(consoleCookieName.length + 1);
+  if (cookie) consoleSessions.delete(cookie);
+  res.setHeader('Set-Cookie', `${consoleCookieName}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`);
+  sendOk(res, { authenticated: false });
+});
 
 app.use(express.json({ limit: '4mb', strict: false }));
 app.use((error: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
@@ -195,15 +271,27 @@ function slugifyImportName(raw: string): string {
 
 function extractImportText(raw: string): string {
   const trimmed = raw.trim();
-  const fence = trimmed.match(/```(?:json|jsonc|mcp\.json)?\s*\n([\s\S]*?)```/i);
-  if (fence) {
+  const fences = trimmed.matchAll(/```(?:json|jsonc|mcp\.json)?\s*\n([\s\S]*?)```/gi);
+  let firstValidJson: string | undefined;
+  for (const fence of fences) {
     const inner = fence[1].trim();
     try {
-      JSON.parse(inner);
-      return inner;
+      const parsed = JSON.parse(inner);
+      if (!firstValidJson) firstValidJson = inner;
+      if (
+        parsed &&
+        typeof parsed === 'object' &&
+        !Array.isArray(parsed) &&
+        (isServerConfig(parsed) || parsed.mcpServers || parsed.servers)
+      ) {
+        return inner;
+      }
     } catch {
-      // Fall through and parse the whole document, including Skill markdown.
+      // Ignore non-JSON fenced blocks and continue scanning.
     }
+  }
+  if (firstValidJson && !trimmed.startsWith('---')) {
+    return firstValidJson;
   }
   return trimmed;
 }
@@ -239,6 +327,24 @@ function parseImportMaterial(material: string) {
     parsed = undefined;
   }
 
+  // Support standard MCP Registry server.json manifests (e.g. upstash/context7 server.json)
+  if (
+    parsed &&
+    typeof parsed === 'object' &&
+    !Array.isArray(parsed) &&
+    typeof parsed.name === 'string' &&
+    (Array.isArray(parsed.remotes) || Array.isArray(parsed.packages)) &&
+    !isServerConfig(parsed) &&
+    !parsed.mcpServers &&
+    !parsed.servers
+  ) {
+    try {
+      parsed = JSON.parse(materialFromRegistryEntry(parsed));
+    } catch {
+      // Keep original parsed object if server.json lacks installable remotes/packages
+    }
+  }
+
   let rawName: string | undefined;
   let cfg: Record<string, any> | undefined;
   if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
@@ -266,6 +372,15 @@ function parseImportMaterial(material: string) {
     }
     const env = { ...(cfg.env || {}) };
     const headers = { ...(cfg.headers || {}) };
+    const optionalEnvVars = Array.isArray(cfg._optionalEnvVars)
+      ? (cfg._optionalEnvVars as Array<{ name: string; description?: string; defaultVaultKey: string }>)
+      : [];
+    const vaultRefSet = new Set<string>();
+    for (const val of [...Object.values(env), ...Object.values(headers)]) {
+      if (typeof val !== 'string') continue;
+      const m = val.match(/vault:\/\/([A-Z0-9_]+)/g);
+      if (m) m.forEach((token) => vaultRefSet.add(token));
+    }
     const name = slugifyImportName(rawName);
     const protocol = url ? (cfg.transport === 'sse' || cfg.type === 'sse' ? 'sse' : 'http') : 'stdio';
     return {
@@ -288,6 +403,8 @@ function parseImportMaterial(material: string) {
         args: Array.isArray(cfg.args) ? cfg.args : [],
         envVarNames: Object.keys(env),
         requiredSecretNames: requiredSecretNames(env, headers),
+        vaultRefs: Array.from(vaultRefSet),
+        ...(optionalEnvVars.length ? { optionalEnvVars } : {}),
         requiresCustomCommandApproval: protocol === 'stdio' && stdioRequiresCustomCommandApproval(String(command)),
         requiresCommandTrust: protocol === 'stdio' && stdioRequiresCommandTrust(String(command), Array.isArray(cfg.args) ? cfg.args : []),
       },
@@ -398,10 +515,55 @@ function materialFromRegistryEntry(raw: unknown): string {
   const pkg = Array.isArray(entry.packages) ? entry.packages[0] : undefined;
   const endpoint = remote?.url || entry.url;
   const transport = remote?.type === 'sse' || entry.transport === 'sse' ? 'sse' : entry.transport;
-  const env = Object.fromEntries((pkg?.environmentVariables || []).map((item: any) => [item.name, item.value || '']));
+  const env: Record<string, string> = {};
+  const optionalEnvVars: Array<{ name: string; description?: string; defaultVaultKey: string }> = [];
+  for (const item of Array.isArray(pkg?.environmentVariables) ? pkg.environmentVariables : []) {
+    if (!item || typeof item.name !== 'string' || !item.name.trim()) continue;
+    const rawVal = typeof item.value === 'string' ? item.value.trim() : '';
+    const vaultKey = item.name.trim().toUpperCase().replace(/[^A-Z0-9_]/g, '_');
+    if (rawVal) {
+      env[item.name] = rawVal;
+    } else if (item.isRequired === true) {
+      env[item.name] = `vault://${vaultKey}`;
+    } else if (item.isSecret || /(TOKEN|KEY|SECRET|PASSWORD|DSN|AUTH)/i.test(item.name)) {
+      optionalEnvVars.push({
+        name: item.name,
+        description: typeof item.description === 'string' ? item.description : undefined,
+        defaultVaultKey: vaultKey,
+      });
+    } else {
+      env[item.name] = '';
+    }
+  }
   const name = entry.name || entry.title || 'registry-server';
+  const headers: Record<string, string> = {};
+  if (Array.isArray(remote?.headers)) {
+    for (const h of remote.headers) {
+      if (!h || typeof h.name !== 'string' || !h.name.trim()) continue;
+      if (h.value && typeof h.value === 'string') {
+        headers[h.name] = h.value;
+      } else if (h.isRequired !== false && (h.isSecret || /authorization|token|api[-_]?key/i.test(h.name))) {
+        const isGithub = String(endpoint || name).toLowerCase().includes('github');
+        const vaultKey = isGithub
+          ? 'GITHUB_PERSONAL_TOKEN'
+          : `${slugifyImportName(String(name)).toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_TOKEN`;
+        headers[h.name] = h.name.toLowerCase() === 'authorization' ? `Bearer vault://${vaultKey}` : `vault://${vaultKey}`;
+      }
+    }
+  }
   if (endpoint) {
-    return JSON.stringify({ mcpServers: { [name]: { url: endpoint, transport, env, allowPrivateNetwork: entry.allowPrivateNetwork === true } } });
+    return JSON.stringify({
+      mcpServers: {
+        [name]: {
+          url: endpoint,
+          transport,
+          env,
+          ...(Object.keys(headers).length ? { headers } : {}),
+          ...(optionalEnvVars.length ? { _optionalEnvVars: optionalEnvVars } : {}),
+          allowPrivateNetwork: entry.allowPrivateNetwork === true,
+        },
+      },
+    });
   }
   if (!pkg) throw new Error('Registry entry contains no installable package or remote.');
   const registryType = String(pkg?.registryType || '');
@@ -417,7 +579,16 @@ function materialFromRegistryEntry(raw: unknown): string {
     command = 'uvx';
     args = [`${identifier}${version ? `==${version}` : ''}`, ...packageArguments];
   }
-  return JSON.stringify({ mcpServers: { [name]: { command, args, env } } });
+  return JSON.stringify({
+    mcpServers: {
+      [name]: {
+        command,
+        args,
+        env,
+        ...(optionalEnvVars.length ? { _optionalEnvVars: optionalEnvVars } : {}),
+      },
+    },
+  });
 }
 
 function safeZipEntries(archive: Buffer): Map<string, Buffer> {
@@ -557,23 +728,65 @@ async function installRegistryMcpb(pending: PendingImport, approvals: { trustedC
 
 async function readRemoteMaterial(repoUrl: string, allowPrivateNetwork: boolean): Promise<string> {
   const suppliedUrl = repoUrl.trim();
-  const githubRepo = suppliedUrl.match(/^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)(?:\.git)?\/?$/i);
-  if (githubRepo) {
+  const githubBlob = suppliedUrl.match(
+    /^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/blob\/([^/]+)\/(.+)$/i
+  );
+  const githubRepo = suppliedUrl.match(
+    /^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?(?:\/tree\/([^/]+)\/?)?\/?$/i
+  );
+
+  if (githubBlob || githubRepo) {
     const apiBase = (process.env.TOOLBOX_GITHUB_API_URL || 'https://api.github.com').replace(/\/$/, '');
     const allowGithubPrivate = allowPrivateNetwork || process.env.TOOLBOX_GITHUB_ALLOW_PRIVATE === 'true';
     await validateOutboundUrl(apiBase, { allowPrivateNetwork: allowGithubPrivate });
-    for (const file of ['mcp.json', '.mcp.json', 'SKILL.md']) {
-      const fileUrl = `${apiBase}/repos/${githubRepo[1]}/${githubRepo[2]}/contents/${file}`;
+
+    const fetchRepoFile = async (owner: string, repo: string, filePath: string, ref?: string): Promise<string | null> => {
+      const encodedPath = filePath.split('/').map(encodeURIComponent).join('/');
+      const refSuffix = ref ? `?ref=${encodeURIComponent(ref)}` : '';
+      const fileUrl = `${apiBase}/repos/${owner}/${repo}/contents/${encodedPath}${refSuffix}`;
       const response = await guardedFetch(fileUrl, {
         headers: { accept: 'application/vnd.github+json', 'user-agent': 'Agent-Toolbox' },
       }, { allowPrivateNetwork: allowGithubPrivate });
-      if (!response.ok) continue;
+      if (!response.ok) return null;
       const body = await response.json() as { content?: string; encoding?: string };
       if (body.encoding === 'base64' && body.content) {
         return Buffer.from(body.content.replace(/\n/g, ''), 'base64').toString('utf8');
       }
+      return null;
+    };
+
+    if (githubBlob) {
+      const [, owner, repo, ref, filePath] = githubBlob;
+      const content = await fetchRepoFile(owner, repo, filePath, ref);
+      if (content !== null) return content;
+      throw new Error(`仓库文件未找到：${filePath}`);
     }
-    throw new Error('仓库中没有可用的 mcp.json 或 SKILL.md。');
+
+    if (githubRepo) {
+      const [, owner, repo, ref] = githubRepo;
+      const candidates = [
+        'mcp.json',
+        '.mcp.json',
+        'server.json',
+        '.cursor-plugin/mcp.json',
+        '.claude-plugin/mcp.json',
+        'SKILL.md',
+      ];
+      for (const file of candidates) {
+        const content = await fetchRepoFile(owner, repo, file, ref);
+        if (content !== null) return content;
+      }
+      const readme = await fetchRepoFile(owner, repo, 'README.md', ref);
+      if (readme !== null) {
+        try {
+          parseImportMaterial(readme);
+          return readme;
+        } catch {
+          // README has no parseable mcpServers or SKILL.md block
+        }
+      }
+      throw new Error('仓库中未找到 mcp.json、server.json、SKILL.md 或可解析的 MCP 配置片段。');
+    }
   }
 
   await validateOutboundUrl(suppliedUrl, { allowPrivateNetwork });
@@ -674,7 +887,17 @@ app.post('/api/v1/import-assistant/:id/confirm', async (req, res) => {
           throw new Error(`Registry package type "${pkg.registryType || 'unknown'}" cannot be installed safely.`);
         }
       } else {
-        const payload = { ...pending.payload, ...approvals, approvedByUser: true };
+        const selectedOptional = Array.isArray(req.body?.selectedOptionalEnvKeys)
+          ? (req.body.selectedOptionalEnvKeys as unknown[]).map((k) => String(k).trim()).filter(Boolean)
+          : [];
+        const baseEnv = { ...((pending.payload.env as Record<string, string>) || {}) };
+        for (const optName of selectedOptional) {
+          const vaultKey = optName.toUpperCase().replace(/[^A-Z0-9_]/g, '_');
+          if (/^[A-Z0-9_]+$/.test(vaultKey) && !baseEnv[optName]) {
+            baseEnv[optName] = `vault://${vaultKey}`;
+          }
+        }
+        const payload = { ...pending.payload, env: baseEnv, ...approvals, approvedByUser: true };
         result = gatewayStore.addServer(payload as any);
         if (result.server) await gatewayStore.refreshMcpTools(result.server.id);
       }
@@ -1594,7 +1817,7 @@ app.delete('/api/v1/vault/:key', (req, res) => {
     sendErr(res, 404, 'VAULT_NOT_FOUND', result.error || '未找到指定密钥。');
     return;
   }
-  sendOk(res, gatewayStore.getSnapshot());
+  sendOk(res, gatewayStore.getSnapshot(), { mode: result.mode });
 });
 
 app.get('/api/v1/sync/preflight', (_req, res) => {
@@ -1602,11 +1825,12 @@ app.get('/api/v1/sync/preflight', (_req, res) => {
 });
 
 app.patch('/api/v1/sync/config', (req, res) => {
-  const { repo, branch } = req.body || {};
+  const { repo, branch, secretRef } = req.body || {};
   try {
     gatewayStore.updateSyncConfig({
       repo: typeof repo === 'string' ? repo : undefined,
       branch: typeof branch === 'string' ? branch : undefined,
+      secretRef: typeof secretRef === 'string' ? secretRef : undefined,
     });
     sendOk(res, gatewayStore.getSnapshot());
   } catch (error) {

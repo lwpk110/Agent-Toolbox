@@ -9,6 +9,7 @@ import { api } from '../lib/api';
 import { ProtoIcon } from './ProtoIcon';
 import { DataOriginTag, ProtoMore, ProtoSeg, ProtoStatus, ProtoSwitch, ProtoTip } from './ProtoPrimitives';
 import { ModalDialog } from './ModalDialog';
+import { VaultKeyModal } from './VaultKeyModal';
 
 const SAMPLE_MCP_JSON = `{
   "mcpServers": {
@@ -103,6 +104,8 @@ interface GatewayViewProps {
   onSetServerToolsMode: (serverId: string, mode: ExposureMode) => Promise<void>;
   onPingServer: (serverId: string, serverName: string) => Promise<void>;
   onResolveHitl: (approvalId: string, decision: 'approve' | 'reject') => Promise<void>;
+  onSetVaultKey: (key: string, value: string, serviceName?: string) => Promise<void>;
+  onNavigateVault: () => void;
 }
 
 export function GatewayView({
@@ -117,6 +120,8 @@ export function GatewayView({
   onSetServerToolsMode,
   onPingServer,
   onResolveHitl,
+  onSetVaultKey,
+  onNavigateVault,
 }: GatewayViewProps) {
   const [instructionsDraft, setInstructionsDraft] = useState(state.mcpGatewayInstructions ?? '');
   const [instructionsSetting, setInstructionsSetting] = useState(state.mcpGatewayInstructions);
@@ -150,6 +155,13 @@ export function GatewayView({
   const [infoTip, setInfoTip] = useState<{ title: string; body: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [pingingId, setPingingId] = useState<string | null>(null);
+  const [vaultModal, setVaultModal] = useState<{
+    prefillKey: string | null;
+    defaultSvc?: string;
+    autoPingServer?: McpServer;
+    insertTarget?: 'env' | 'headers' | 'secretRef';
+  } | null>(null);
+  const [vaultInsertKey, setVaultInsertKey] = useState<string>(state.vault[0]?.key || '');
 
   // Add MCP JSON import fields
   const [rawMcpJson, setRawMcpJson] = useState(SAMPLE_MCP_JSON);
@@ -179,6 +191,42 @@ export function GatewayView({
     all: state.servers.length,
     ok: state.servers.filter((s) => s.state === 'ok').length,
     quarantined: quarantinedServers.length,
+  };
+
+  const extractMissingKeyForServer = (s: McpServer): string | null => {
+    const refs = new Set<string>();
+    const collect = (val?: string) => {
+      if (!val) return;
+      const matches = val.matchAll(/vault:\/\/([A-Z0-9_]+)/g);
+      for (const m of matches) refs.add(m[1]);
+    };
+    collect(s.secretRef);
+    Object.values(s.env || {}).forEach(collect);
+    Object.values(s.headers || {}).forEach(collect);
+    for (const k of refs) {
+      if (!state.vault.find((v) => v.key === k)?.configured) return k;
+    }
+    const errMatch = s.lastError?.match(/缺少 Vault 密钥：([A-Z0-9_]+)/);
+    if (errMatch) return errMatch[1];
+    if (s.lastError && /401|unauthorized|auth|token/i.test(s.lastError)) {
+      return s.commandOrUrl.toLowerCase().includes('github') ? 'GITHUB_PERSONAL_TOKEN' : null;
+    }
+    return refs.values().next().value || null;
+  };
+
+  const appendVaultRefLine = (kind: 'env' | 'headers', keyName: string) => {
+    const clean = keyName.trim().replace(/^vault:\/\//, '').toUpperCase();
+    if (!clean) return;
+    if (kind === 'env') {
+      const line = `${clean}=vault://${clean}`;
+      setSrvEnvText((prev) => (prev.trim() ? `${prev.trim()}\n${line}` : line));
+    } else {
+      const line = `Authorization=Bearer vault://${clean}`;
+      setSrvHeadersText((prev) => (prev.trim() ? `${prev.trim()}\n${line}` : line));
+    }
+    if (!srvSecret) {
+      setSrvSecret(`vault://${clean}`);
+    }
   };
 
   const filteredServers = useMemo(() => {
@@ -561,6 +609,12 @@ export function GatewayView({
               ) : (
                 filteredServers.map((s) => {
                   const isBad = s.state === 'quarantined';
+                  const isOffline = s.enabled && !isBad && s.state === 'offline';
+                  const isDegraded = s.enabled && !isBad && s.state === 'degraded';
+                  const isPlaceholderOnly =
+                    s.origin !== 'demo' &&
+                    s.tools.length === 1 &&
+                    s.tools[0]?.remoteName === 'run_action';
                   const isOpen = Boolean(expanded[s.id]);
                   const activeSub = serverSubTab[s.id] || 'tools';
                   const q = query.trim().toLowerCase();
@@ -603,12 +657,30 @@ export function GatewayView({
                           >
                             {cmdLine}
                           </div>
+                          {(s.lastError || isPlaceholderOnly) && s.enabled && !isBad && (
+                            <div
+                              className="small od-truncate"
+                              style={{
+                                maxWidth: 420,
+                                paddingLeft: 24,
+                                fontWeight: 400,
+                                color: isOffline ? 'var(--bad)' : 'var(--warn)',
+                              }}
+                              title={s.lastError || '当前仅占位工具，尚未成功同步远端工具列表'}
+                            >
+                              {s.lastError ? `同步失败：${s.lastError}` : '尚未同步真实工具（当前仅占位工具）'}
+                            </div>
+                          )}
                         </td>
                         <td>
                           {isBad ? (
                             <ProtoStatus kind="bad" text="已隔离" />
                           ) : !s.enabled ? (
                             <ProtoStatus kind="off" text="已停用" />
+                          ) : isOffline ? (
+                            <ProtoStatus kind="bad" text="连接失败" />
+                          ) : isDegraded ? (
+                            <ProtoStatus kind="warn" text="待补密钥" />
                           ) : (
                             <ProtoStatus kind="ok" text="正常" />
                           )}
@@ -710,6 +782,72 @@ export function GatewayView({
                           </td>
                         </tr>
                       )}
+
+                      {/* Warning banner when server failed to sync or only holds placeholder tool */}
+                      {isOpen && s.enabled && !isBad && (isOffline || isDegraded || isPlaceholderOnly || s.lastError) && (() => {
+                        const missingKey = extractMissingKeyForServer(s);
+                        return (
+                          <tr>
+                            <td colSpan={6} style={{ padding: '10px 14px' }}>
+                              <div className={`flash ${isOffline ? 'bad' : 'warn'}`} style={{ margin: 0 }}>
+                                <ProtoIcon name="alert" />
+                                <div className="t">
+                                  <b>
+                                    {isPlaceholderOnly
+                                      ? '当前仅显示初始占位工具（run_action），尚未从下游拉取到真实工具列表'
+                                      : isDegraded
+                                      ? '该服务缺少必需密钥，暂无法同步下游工具'
+                                      : '下游服务连接或同步失败'}
+                                  </b>
+                                  <span>
+                                    {s.lastError
+                                      ? `原因：${s.lastError}`
+                                      : '若该服务需要鉴权，请点「填写密钥」或在「编辑配置」中选取 Vault 引用后点击「Ping 重新拉取」。'}
+                                  </span>
+                                </div>
+                                <div className="od-row" style={{ '--od-gap': '6px', flexShrink: 0, flexWrap: 'wrap' } as CSSProperties}>
+                                  <button
+                                    type="button"
+                                    className="btn sm"
+                                    onClick={() =>
+                                      setVaultModal({
+                                        prefillKey: missingKey,
+                                        defaultSvc: s.name,
+                                        autoPingServer: s,
+                                      })
+                                    }
+                                  >
+                                    <ProtoIcon name="key" />
+                                    <span>{missingKey ? `填写 ${missingKey}` : '填写密钥'}</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn sm"
+                                    onClick={() => openEditDialog(s)}
+                                  >
+                                    <span>编辑配置</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn sm pri"
+                                    disabled={pingingId === s.id}
+                                    onClick={async () => {
+                                      setPingingId(s.id);
+                                      try {
+                                        await onPingServer(s.id, s.name);
+                                      } finally {
+                                        setPingingId(null);
+                                      }
+                                    }}
+                                  >
+                                    <span>{pingingId === s.id ? '探测中…' : 'Ping 重新拉取'}</span>
+                                  </button>
+                                </div>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })()}
 
                       {/* Primitive 1: Tools */}
                       {isOpen &&
@@ -1046,7 +1184,40 @@ export function GatewayView({
             </div>}
             {srvProto === 'stdio' ? (
               <div className="field">
-                <label htmlFor="srvEnv">环境变量 (KEY=VALUE，每行一条，支持 vault://)</label>
+                <div className="od-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: '6px' }}>
+                  <label htmlFor="srvEnv">环境变量 (KEY=VALUE，每行一条，支持 vault://)</label>
+                  <div className="od-row" style={{ '--od-gap': '6px' } as CSSProperties}>
+                    <select
+                      aria-label="选择要插入 Env 的 Vault 密钥"
+                      className="input mono"
+                      style={{ height: '26px', fontSize: '12px', padding: '0 8px', width: 'auto' }}
+                      value={vaultInsertKey || state.vault[0]?.key || ''}
+                      onChange={(e) => setVaultInsertKey(e.target.value)}
+                    >
+                      {state.vault.length === 0 && <option value="">暂无 Vault 密钥</option>}
+                      {state.vault.map((v) => (
+                        <option key={v.key} value={v.key}>
+                          vault://{v.key} {v.configured ? '' : '(待填写)'}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      className="btn sm"
+                      disabled={!vaultInsertKey && !state.vault[0]?.key}
+                      onClick={() => appendVaultRefLine('env', vaultInsertKey || state.vault[0]?.key || '')}
+                    >
+                      <span>插入 Env</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn sm"
+                      onClick={() => setVaultModal({ prefillKey: null, defaultSvc: srvName || undefined, insertTarget: 'env' })}
+                    >
+                      <span>+ 新建</span>
+                    </button>
+                  </div>
+                </div>
                 <textarea
                   id="srvEnv"
                   rows={2}
@@ -1059,7 +1230,40 @@ export function GatewayView({
               </div>
             ) : (
               <div className="field">
-                <label htmlFor="srvHeaders">HTTP 请求头 (Header=Value，每行一条)</label>
+                <div className="od-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: '6px' }}>
+                  <label htmlFor="srvHeaders">HTTP 请求头 (Header=Value，每行一条)</label>
+                  <div className="od-row" style={{ '--od-gap': '6px' } as CSSProperties}>
+                    <select
+                      aria-label="选择要插入 Headers 的 Vault 密钥"
+                      className="input mono"
+                      style={{ height: '26px', fontSize: '12px', padding: '0 8px', width: 'auto' }}
+                      value={vaultInsertKey || state.vault[0]?.key || ''}
+                      onChange={(e) => setVaultInsertKey(e.target.value)}
+                    >
+                      {state.vault.length === 0 && <option value="">暂无 Vault 密钥</option>}
+                      {state.vault.map((v) => (
+                        <option key={v.key} value={v.key}>
+                          vault://{v.key} {v.configured ? '' : '(待填写)'}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      className="btn sm"
+                      disabled={!vaultInsertKey && !state.vault[0]?.key}
+                      onClick={() => appendVaultRefLine('headers', vaultInsertKey || state.vault[0]?.key || '')}
+                    >
+                      <span>插入 Bearer</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn sm"
+                      onClick={() => setVaultModal({ prefillKey: null, defaultSvc: srvName || undefined, insertTarget: 'headers' })}
+                    >
+                      <span>+ 新建</span>
+                    </button>
+                  </div>
+                </div>
                 <textarea
                   id="srvHeaders"
                   rows={2}
@@ -1099,14 +1303,29 @@ export function GatewayView({
                 />
               </div>
               <div className="field">
-                <label htmlFor="srvSecret">关联 Vault 密钥名（可选）</label>
-                <input
+                <div className="od-row" style={{ justifyContent: 'space-between' }}>
+                  <label htmlFor="srvSecret">关联 Vault 密钥（可选）</label>
+                  <button
+                    type="button"
+                    className="btn link sm"
+                    onClick={() => setVaultModal({ prefillKey: null, defaultSvc: srvName || undefined, insertTarget: 'secretRef' })}
+                  >
+                    + 新建密钥
+                  </button>
+                </div>
+                <select
                   id="srvSecret"
                   className="input mono"
-                  value={srvSecret}
-                  onChange={(e) => setSrvSecret(e.target.value)}
-                  placeholder="如 LINEAR_API_KEY"
-                />
+                  value={srvSecret.replace(/^vault:\/\//, '')}
+                  onChange={(e) => setSrvSecret(e.target.value ? `vault://${e.target.value}` : '')}
+                >
+                  <option value="">（不单独绑定主密钥）</option>
+                  {state.vault.map((v) => (
+                    <option key={v.key} value={v.key}>
+                      vault://{v.key} {v.configured ? `(${v.maskedValue})` : '(待填写)'}
+                    </option>
+                  ))}
+                </select>
               </div>
             </div>
           </>
@@ -1139,14 +1358,32 @@ export function GatewayView({
             </select>
           </div>
           <div className="field">
-            <label htmlFor="editSecret">Vault 密钥引用</label>
-            <input
+            <div className="od-row" style={{ justifyContent: 'space-between' }}>
+              <label htmlFor="editSecret">Vault 密钥引用</label>
+              <button
+                type="button"
+                className="btn link sm"
+                onClick={() => setVaultModal({ prefillKey: null, defaultSvc: editTarget?.name, insertTarget: 'secretRef' })}
+              >
+                + 新建密钥
+              </button>
+            </div>
+            <select
               id="editSecret"
               className="input mono"
-              value={srvSecret}
-              onChange={(e) => setSrvSecret(e.target.value)}
-              placeholder="vault://GITHUB_TOKEN"
-            />
+              value={srvSecret.replace(/^vault:\/\//, '')}
+              onChange={(e) => setSrvSecret(e.target.value ? `vault://${e.target.value}` : '')}
+            >
+              <option value="">（不单独绑定主密钥）</option>
+              {srvSecret && !state.vault.some((v) => `vault://${v.key}` === srvSecret) && (
+                <option value={srvSecret.replace(/^vault:\/\//, '')}>{srvSecret}</option>
+              )}
+              {state.vault.map((v) => (
+                <option key={v.key} value={v.key}>
+                  vault://{v.key} {v.configured ? `(${v.maskedValue})` : '(待填写)'}
+                </option>
+              ))}
+            </select>
           </div>
         </div>
         <div className="field">
@@ -1174,7 +1411,40 @@ export function GatewayView({
               <label><input type="checkbox" checked={srvAllowCustomCommand} onChange={e => setSrvAllowCustomCommand(e.target.checked)} /> 批准自定义绝对路径</label>
             </div>
             <div className="field">
-              <label htmlFor="editEnv">环境变量 (KEY=VALUE，每行一条)</label>
+              <div className="od-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: '6px' }}>
+                <label htmlFor="editEnv">环境变量 (KEY=VALUE，每行一条)</label>
+                <div className="od-row" style={{ '--od-gap': '6px' } as CSSProperties}>
+                  <select
+                    aria-label="选择要插入 Env 的 Vault 密钥"
+                    className="input mono"
+                    style={{ height: '26px', fontSize: '12px', padding: '0 8px', width: 'auto' }}
+                    value={vaultInsertKey || state.vault[0]?.key || ''}
+                    onChange={(e) => setVaultInsertKey(e.target.value)}
+                  >
+                    {state.vault.length === 0 && <option value="">暂无 Vault 密钥</option>}
+                    {state.vault.map((v) => (
+                      <option key={v.key} value={v.key}>
+                        vault://{v.key} {v.configured ? '' : '(待填写)'}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    disabled={!vaultInsertKey && !state.vault[0]?.key}
+                    onClick={() => appendVaultRefLine('env', vaultInsertKey || state.vault[0]?.key || '')}
+                  >
+                    <span>插入 Env</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    onClick={() => setVaultModal({ prefillKey: null, defaultSvc: editTarget?.name, insertTarget: 'env' })}
+                  >
+                    <span>+ 新建</span>
+                  </button>
+                </div>
+              </div>
               <textarea
                 id="editEnv"
                 rows={3}
@@ -1187,7 +1457,40 @@ export function GatewayView({
           </>
         ) : (
           <div className="field">
-            <label htmlFor="editHeaders">HTTP 请求头 (Header=Value，每行一条)</label>
+            <div className="od-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: '6px' }}>
+              <label htmlFor="editHeaders">HTTP 请求头 (Header=Value，每行一条)</label>
+              <div className="od-row" style={{ '--od-gap': '6px' } as CSSProperties}>
+                <select
+                  aria-label="选择要插入 Headers 的 Vault 密钥"
+                  className="input mono"
+                  style={{ height: '26px', fontSize: '12px', padding: '0 8px', width: 'auto' }}
+                  value={vaultInsertKey || state.vault[0]?.key || ''}
+                  onChange={(e) => setVaultInsertKey(e.target.value)}
+                >
+                  {state.vault.length === 0 && <option value="">暂无 Vault 密钥</option>}
+                  {state.vault.map((v) => (
+                    <option key={v.key} value={v.key}>
+                      vault://{v.key} {v.configured ? '' : '(待填写)'}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  className="btn sm"
+                  disabled={!vaultInsertKey && !state.vault[0]?.key}
+                  onClick={() => appendVaultRefLine('headers', vaultInsertKey || state.vault[0]?.key || '')}
+                >
+                  <span>插入 Bearer</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn sm"
+                  onClick={() => setVaultModal({ prefillKey: null, defaultSvc: editTarget?.name, insertTarget: 'headers' })}
+                >
+                  <span>+ 新建</span>
+                </button>
+              </div>
+            </div>
             <textarea
               id="editHeaders"
               rows={3}
@@ -1216,6 +1519,28 @@ export function GatewayView({
         )}
         {formErr && <span className="err">{formErr}</span>}
       </ModalDialog>
+
+      <VaultKeyModal
+        open={Boolean(vaultModal)}
+        prefillKey={vaultModal?.prefillKey ?? null}
+        defaultServiceName={vaultModal?.defaultSvc}
+        existingKeys={state.vault.map((v) => v.key)}
+        onClose={() => setVaultModal(null)}
+        onSave={async (key, value, svc) => {
+          await onSetVaultKey(key, value, svc);
+          setVaultInsertKey(key);
+          if (vaultModal?.insertTarget === 'env') {
+            appendVaultRefLine('env', key);
+          } else if (vaultModal?.insertTarget === 'headers') {
+            appendVaultRefLine('headers', key);
+          } else if (vaultModal?.insertTarget === 'secretRef') {
+            setSrvSecret(`vault://${key}`);
+          }
+          if (vaultModal?.autoPingServer) {
+            await onPingServer(vaultModal.autoPingServer.id, vaultModal.autoPingServer.name);
+          }
+        }}
+      />
 
       <ModalDialog
         open={Boolean(infoTip)}

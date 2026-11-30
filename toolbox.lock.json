@@ -1,4 +1,12 @@
 {
   "lockVersion": 1,
-  "servers": {}
+  "servers": {
+    "fixture": {
+      "fingerprint": "c527fe78d90dc067fef3e42da5d0d0250f29cdba2e2cbb3d7565240b311172ea",
+      "lockedAt": "2026-11-30T12:31:29.597Z",
+      "tools": {
+        "echo": "3e964a8967f5d48140fd8234d718bfb7eb94969837a41c04dd976e36d3593689"
+      }
+    }
+  }
 }
