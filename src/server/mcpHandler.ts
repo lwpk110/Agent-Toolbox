@@ -130,14 +130,17 @@ export function createMcpHandler(store: GatewayStore) {
       const params = msg.params || {};
       let result: unknown;
       switch (msg.method) {
-        case 'initialize':
+        case 'initialize': {
           if (typeof params.protocolVersion !== 'string' || !isObject(params.clientInfo) || typeof params.clientInfo.name !== 'string') throw new RpcError(-32602, 'Invalid initialize params');
+          const instructions = store.getMcpInstructions();
           result = {
+            ...(instructions === undefined ? {} : { instructions }),
             protocolVersion: ['2025-06-18', '2025-03-26', '2024-11-05'].includes(params.protocolVersion) ? params.protocolVersion : '2025-06-18',
             capabilities: { tools: { listChanged: true }, resources: {}, prompts: {}, completions: {} },
             serverInfo: { name: 'agent-toolbox', version: '0.0.0' },
           };
           break;
+        }
         case 'ping': result = {}; break;
         case 'tools/list': await store.refreshMcpTools(); result = { tools: store.getMcpTools(hostName) }; break;
         case 'resources/list': result = { resources: store.getResourcesListForMcp() }; break;

@@ -362,6 +362,7 @@ export interface TrinitySearchResult {
 
 export interface GatewayStateSnapshot {
   visibility: VisibilitySettings;
+  mcpGatewayInstructions: string | null;
   metrics: GatewaySummaryMetrics;
   hosts: HostProfile[];
   middleware: MiddlewareRule[];

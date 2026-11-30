@@ -24,6 +24,7 @@ class StdioSession {
   private resourceTemplateList = false;
   private promptList = false;
   private completionSupport = false;
+  private instructions?: string;
   readonly ready: Promise<void>;
 
   constructor(server: McpServer, onDisconnect: () => void, onToolsChanged: () => void) {
@@ -67,6 +68,7 @@ class StdioSession {
       this.resourceTemplateList = Boolean(result.capabilities.resources);
       this.promptList = Boolean(result.capabilities.prompts);
       this.completionSupport = Boolean(result.capabilities.completions);
+      this.instructions = typeof result.instructions === 'string' && result.instructions.length > 0 ? result.instructions : undefined;
       this.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
     }).catch(error => { fail(`handshake failed: ${String(error)}`); throw this.failed; });
   }
@@ -88,6 +90,7 @@ class StdioSession {
   listsResources() { return this.resourceList; }
   listsResourceTemplates() { return this.resourceTemplateList; }
   listsPrompts() { return this.promptList; }
+  getInstructions() { return this.failed ? undefined : this.instructions; }
   supportsCompletions() { return this.completionSupport; }
 
   // Optional lists must not disconnect the session on timeout or a malformed reply.
@@ -104,7 +107,7 @@ class StdioSession {
     });
   }
 
-  close() { this.child.kill(); }
+  close() { this.instructions = undefined; this.child.kill(); }
 }
 
 export class DownstreamMcp {
@@ -130,6 +133,10 @@ export class DownstreamMcp {
     }
     await entry.session.ready;
     return entry.session;
+  }
+
+  getInstructions(serverId: string): string | undefined {
+    return this.sessions.get(serverId)?.session.getInstructions();
   }
 
   async list(server: McpServer): Promise<DownstreamTool[]> {

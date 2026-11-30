@@ -1,3 +1,4 @@
+import { TOOLBOX_MCP_INSTRUCTIONS } from './mcpInstructions';
 import { validatedCapabilities } from './capabilityMetadata';
 import { uriTemplateMatches } from './uriTemplateMatcher';
 import { checkOutboundUrl, guardedFetch } from './outboundUrlGuard';
@@ -1404,6 +1405,7 @@ export class GatewayStore {
     timer: ReturnType<typeof setTimeout>;
   }>();
   private auditLogs: AuditRpcEvent[] = [];
+  private mcpGatewayInstructions: string | null = null;
   private visibility: VisibilitySettings = {
     showDemo: process.env.TOOLBOX_DEMO_DATA === 'on',
     showFixtures: process.env.TOOLBOX_FIXTURE !== 'off',
@@ -1459,10 +1461,12 @@ export class GatewayStore {
       pendingApprovals: this.pendingApprovals,
       auditLogs: this.auditLogs,
       visibility: this.visibility,
+      mcpGatewayInstructions: this.mcpGatewayInstructions,
     };
   }
 
   private restoreState(saved: PersistedGatewayState): void {
+    this.mcpGatewayInstructions = typeof saved.mcpGatewayInstructions === 'string' ? saved.mcpGatewayInstructions : null;
     const arrayFields = ['hosts', 'middleware', 'servers', 'quarantines', 'skills', 'docs', 'memories', 'vaultEntries', 'pendingApprovals', 'auditLogs'] as const;
     for (const field of arrayFields) {
       if (Array.isArray(saved[field])) Object.assign(this, { [field]: saved[field] });
@@ -1833,6 +1837,7 @@ export class GatewayStore {
     const metrics = this.getMetrics(servers, skills, quarantines, vault);
     return {
       visibility: this.getVisibility(),
+      mcpGatewayInstructions: this.mcpGatewayInstructions,
       metrics,
       hosts,
       middleware: this.middleware,
@@ -4268,8 +4273,7 @@ export class GatewayStore {
 
   private getResourceEntriesForMcp(): Array<{ server: McpServer; resource: McpResource }> {
     const seenUris = new Set<string>();
-    return this.servers
-      .filter((s) => s.enabled && s.state !== 'quarantined' && this.isOriginVisible(s.origin))
+    return this.getVisibleMcpServers()
       .flatMap(server => validatedCapabilities(server.id, 'resource', server.resources ?? []).flatMap(resource => {
         if (seenUris.has(resource.uri)) {
           console.warn(`[mcp] service ${JSON.stringify(server.id)} resource omitted: uri conflict`);
@@ -4280,14 +4284,40 @@ export class GatewayStore {
       }));
   }
 
+  public getMcpInstructionsSetting(): { instructions: string | null } {
+    return { instructions: this.mcpGatewayInstructions };
+  }
+
+  public setMcpInstructions(instructions: string | null): { instructions: string | null } {
+    this.mcpGatewayInstructions = instructions;
+    this.scheduleSave();
+    return this.getMcpInstructionsSetting();
+  }
+
+  public getMcpInstructions(): string | undefined {
+    const gateway = this.mcpGatewayInstructions ?? TOOLBOX_MCP_INSTRUCTIONS;
+    const parts = gateway.length > 0 ? [gateway] : [];
+    for (const server of this.getVisibleMcpServers()) {
+      const text = server.protocol === 'stdio' && server.connectOnStart !== false
+        ? this.downstream.getInstructions(server.id)
+        : downstreamPool.getInstructions(server);
+      if (typeof text === 'string' && text.length > 0) parts.push(text);
+    }
+    const composed = parts.join('\n\n');
+    return composed.length > 0 ? this.redactSensitiveText(composed) : undefined;
+  }
+
+  private getVisibleMcpServers(): McpServer[] {
+    return this.servers.filter(server => server.enabled && server.state !== 'quarantined' && this.isOriginVisible(server.origin));
+  }
+
   public getResourcesListForMcp(): McpResource[] {
     return this.getResourceEntriesForMcp().map(entry => entry.resource);
   }
 
   private getResourceTemplateEntriesForMcp(): Array<{ server: McpServer; resourceTemplate: McpResourceTemplate }> {
     const seenTemplates = new Set<string>();
-    return this.servers
-      .filter(server => server.enabled && server.state !== 'quarantined' && this.isOriginVisible(server.origin))
+    return this.getVisibleMcpServers()
       .flatMap(server => validatedCapabilities(server.id, 'resourceTemplate', server.resourceTemplates ?? []).flatMap(resourceTemplate => {
         if (seenTemplates.has(resourceTemplate.uriTemplate)) {
           console.warn(`[mcp] service ${JSON.stringify(server.id)} resource template omitted: uriTemplate conflict`);
@@ -4303,8 +4333,7 @@ export class GatewayStore {
   }
 
   private getPromptEntriesForMcp(): Array<{ server: McpServer; prompt: McpPrompt }> {
-    return this.servers
-      .filter((s) => s.enabled && s.state !== 'quarantined' && this.isOriginVisible(s.origin))
+    return this.getVisibleMcpServers()
       .flatMap(server => validatedCapabilities(server.id, 'prompt', server.prompts ?? []).map(prompt => ({ server, prompt })));
   }
 

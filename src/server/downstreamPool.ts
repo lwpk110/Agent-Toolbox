@@ -55,6 +55,7 @@ class StdioMcpConnection {
   private initPromise: Promise<void> | null = null;
   private stderrTail: string[] = [];
   private completionSupport = false;
+  private instructions?: string;
 
   constructor(
     private readonly serverId: string,
@@ -207,6 +208,7 @@ class StdioMcpConnection {
         capturedServerInfo = res.result.serverInfo as { name?: string; version?: string };
       }
       this.completionSupport = Boolean(res.result?.capabilities && (res.result.capabilities as Record<string, unknown>).completions);
+      this.instructions = typeof res.result?.instructions === 'string' && res.result.instructions.length > 0 ? res.result.instructions : undefined;
       this.notify('notifications/initialized', {});
       this.initialized = true;
     })();
@@ -218,6 +220,8 @@ class StdioMcpConnection {
       this.initPromise = null;
     }
   }
+
+  public getInstructions() { return this.initialized ? this.instructions : undefined; }
 
   public supportsCompletions() { return this.completionSupport; }
 
@@ -269,6 +273,7 @@ class HttpMcpSession {
   private nextId = 1;
   private initialized = false;
   private completionSupport = false;
+  private instructions?: string;
 
   constructor(
     private readonly url: string,
@@ -347,6 +352,7 @@ class HttpMcpSession {
       throw new Error(`HTTP MCP initialize failed: ${res.error.message}`);
     }
     this.completionSupport = Boolean(res.result?.capabilities && (res.result.capabilities as Record<string, unknown>).completions);
+    this.instructions = typeof res.result?.instructions === 'string' && res.result.instructions.length > 0 ? res.result.instructions : undefined;
     await this.notify('notifications/initialized', {});
     this.initialized = true;
     const serverInfo =
@@ -356,12 +362,18 @@ class HttpMcpSession {
     return { serverInfo };
   }
 
+  public getInstructions() { return this.initialized ? this.instructions : undefined; }
+
   public supportsCompletions() { return this.completionSupport; }
 }
 
 export class DownstreamPool {
   private stdioConnections = new Map<string, { key: string; conn: StdioMcpConnection }>();
   private httpSessions = new Map<string, { key: string; conn: HttpMcpSession }>();
+
+  public getInstructions(server: McpServer): string | undefined {
+    return (server.protocol === 'stdio' ? this.stdioConnections.get(server.id) : this.httpSessions.get(server.id))?.conn.getInstructions();
+  }
 
   private getStdioConnection(
     server: McpServer,

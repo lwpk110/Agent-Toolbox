@@ -768,6 +768,21 @@ app.get('/health', (_req, res) => {
 });
 
 /* ---------- Agent-Toolbox Gateway REST API (/api/v1/*) ---------- */
+app.get('/api/v1/settings/mcp-instructions', (_req, res) => {
+  sendOk(res, gatewayStore.getMcpInstructionsSetting());
+});
+
+app.put('/api/v1/settings/mcp-instructions', (req, res) => {
+  const body = req.body;
+  if (!body || typeof body !== 'object' || Array.isArray(body)
+    || Object.keys(body).length !== 1 || !Object.hasOwn(body, 'instructions')
+    || (body.instructions !== null && typeof body.instructions !== 'string')) {
+    sendErr(res, 400, 'INVALID_MCP_INSTRUCTIONS', 'instructions 必须是字符串或 null，且不能包含其他字段。');
+    return;
+  }
+  sendOk(res, gatewayStore.setMcpInstructions(body.instructions));
+});
+
 app.get('/api/v1/settings/visibility', (_req, res) => {
   sendOk(res, gatewayStore.getVisibility());
 });
