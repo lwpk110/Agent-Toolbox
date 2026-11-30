@@ -132,7 +132,7 @@ export function createMcpHandler(store: GatewayStore) {
           if (typeof params.protocolVersion !== 'string' || !isObject(params.clientInfo) || typeof params.clientInfo.name !== 'string') throw new RpcError(-32602, 'Invalid initialize params');
           result = {
             protocolVersion: ['2025-06-18', '2025-03-26', '2024-11-05'].includes(params.protocolVersion) ? params.protocolVersion : '2025-06-18',
-            capabilities: { tools: { listChanged: true } },
+            capabilities: { tools: { listChanged: true }, resources: {}, prompts: {} },
             serverInfo: { name: 'agent-toolbox', version: '0.0.0' },
           };
           break;
@@ -140,6 +140,14 @@ export function createMcpHandler(store: GatewayStore) {
         case 'tools/list': await store.refreshMcpTools(); result = { tools: store.getMcpTools(hostName) }; break;
         case 'resources/list': result = { resources: store.getResourcesListForMcp() }; break;
         case 'prompts/list': result = { prompts: store.getPromptsListForMcp() }; break;
+        case 'resources/read':
+          if (typeof params.uri !== 'string') throw new RpcError(-32602, 'Invalid resources/read params');
+          result = await store.readMcpResource(params.uri);
+          break;
+        case 'prompts/get':
+          if (typeof params.name !== 'string' || (params.arguments !== undefined && !isObject(params.arguments))) throw new RpcError(-32602, 'Invalid prompts/get params');
+          result = await store.getMcpPrompt(params.name, params.arguments);
+          break;
         case 'tools/call': {
           if (typeof params.name !== 'string' || (params.arguments !== undefined && !isObject(params.arguments))) throw new RpcError(-32602, 'Invalid tools/call params');
           let name = canonicalizeMcpName(params.name);

@@ -1669,3 +1669,109 @@ networkTest('resource URIs keep the first service without hiding other resources
     expect(resources.some(r => r.name.startsWith('alpha__'))).toBe(false);
   }
 });
+
+networkTest('resources/read forwards to the listed incumbent through both MCP HTTP routes', async () => {
+  const g = await gateway();
+  for (const name of ['alpha', 'beta']) {
+    const added = await fetch(`${g.url}/api/v1/servers`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name, protocol: 'stdio', commandOrUrl: 'node',
+        args: ['--import', 'tsx/esm', path.resolve('tests/fixtures/resource-uri-mcp.ts'), name],
+        defaultMode: 'pinned', connectOnStart: true }),
+    });
+    expect(added.ok).toBe(true);
+  }
+  const rpc = async (route: string, method: string, params?: unknown) => JSON.parse((await g.rpc({ jsonrpc: '2.0', id: method, method, ...(params === undefined ? {} : { params }) }, 'Codex CLI', route)).text);
+  for (const route of ['/api/mcp/messages', '/api/mcp/sse']) {
+    const initialized = await rpc(route, 'initialize', { protocolVersion: '2025-06-18', clientInfo: { name: 'fixture-host' } });
+    expect(initialized.result.capabilities.resources).toEqual({});
+    expect(initialized.result.capabilities.prompts).toEqual({});
+    const listed = (await rpc(route, 'resources/list')).result.resources as Array<{ name: string; uri: string }>;
+    expect(listed.filter(resource => resource.uri === 'fixture://shared/doc').map(resource => resource.name)).toEqual(['alpha__doc']);
+    expect(new Set(listed.map(resource => resource.uri)).size).toBe(listed.length);
+    for (const [uri, content] of [['fixture://shared/doc', 'alpha-shared-content'], ['fixture://alpha/only', 'alpha-resource-content'], ['fixture://beta/only', 'beta-resource-content']] as const) {
+      const read = await rpc(route, 'resources/read', { uri });
+      expect(read.result.contents[0].text).toBe(content);
+    }
+    const downstreamError = await rpc(route, 'resources/read', { uri: 'fixture://alpha/downstream-error' });
+    expect(downstreamError.error.code).toBe(-32002);
+    expect(downstreamError.error.message).toBe('downstream read denied');
+    expect((await rpc(route, 'resources/read', {})).error.code).toBe(-32602);
+    for (const uri of ['fixture://nobody/missing', 'fixture://template/not-listed']) {
+      const rejected = await rpc(route, 'resources/read', { uri });
+      expect(rejected.error.code).toBe(-32602);
+      expect(JSON.stringify(rejected).includes('beta-shared-content')).toBe(false);
+    }
+
+    const prompts = (await rpc(route, 'prompts/list')).result.prompts as Array<{ name: string }>;
+    expect(prompts.some(prompt => prompt.name === 'alpha__greet')).toBe(true);
+    expect(prompts.some(prompt => prompt.name === 'beta__greet')).toBe(true);
+    expect((await rpc(route, 'resources/list')).result.resources.some((resource: any) => resource.uri === 'repo://dev-team/agent-toolbox-hub/README.md')).toBe(false);
+    expect((await rpc(route, 'resources/list')).result.resources.some((resource: any) => resource.uri === 'postgres://prod/schema/public')).toBe(false);
+    expect((await rpc(route, 'resources/list')).result.resources.some((resource: any) => resource.uri === 'slack://channels/engineering')).toBe(false);
+    expect(prompts.some(prompt => prompt.name === 'github__review_pr')).toBe(false);
+    for (const service of ['alpha', 'beta']) {
+      const prompt = await rpc(route, 'prompts/get', { name: `${service}__greet`, arguments: { who: 'Ada' } });
+      expect(prompt.result.messages[0].content.text).toBe(`${service}:greet:Ada`);
+    }
+    for (const name of ['greet', 'alpha__not_listed']) {
+      const rejected = await rpc(route, 'prompts/get', { name });
+      expect(rejected.error.code).toBe(-32602);
+    }
+    expect((await rpc(route, 'prompts/get', { name: 'alpha__greet', arguments: 'Ada' })).error.code).toBe(-32602);
+    expect((await rpc(route, 'resources/read', { uri: 'repo://dev-team/agent-toolbox-hub/README.md' })).error.code).toBe(-32602);
+    expect((await rpc(route, 'resources/read', { uri: 'postgres://prod/schema/public' })).error.code).toBe(-32602);
+    expect((await rpc(route, 'resources/read', { uri: 'slack://channels/engineering' })).error.code).toBe(-32602);
+    expect((await rpc(route, 'prompts/get', { name: 'github__review_pr' })).error.code).toBe(-32602);
+
+    const tools = (await rpc(route, 'tools/list')).result.tools as Array<{ name: string }>;
+    for (const service of ['alpha', 'beta']) {
+      expect(tools.some(tool => tool.name === `${service}__safe`)).toBe(true);
+      const called = await rpc(route, 'tools/call', { name: `${service}__safe`, arguments: {} });
+      expect(JSON.parse(called.result.content[0].text).content[0].text).toBe(`${service}-safe-result`);
+    }
+    let refreshed: any[] = [];
+    for (let attempt = 0; attempt < 100; attempt++) {
+      refreshed = (await rpc(route, 'resources/list')).result.resources;
+      if (['alpha', 'beta'].every(service => refreshed.some((resource: any) => resource.uri === `fixture://${service}/refreshed`))) break;
+      await delay(20);
+    }
+    expect(refreshed.some((resource: any) => resource.uri === 'fixture://alpha/refreshed')).toBe(true);
+    expect((await rpc(route, 'resources/read', { uri: 'fixture://alpha/refreshed' })).result.contents[0].text).toBe('alpha-resource-content');
+    expect((await rpc(route, 'resources/read', { uri: 'fixture://nobody/still-missing' })).error.code).toBe(-32602);
+  }
+
+  const disabled = await fetch(`${g.url}/api/v1/servers/alpha`, {
+    method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ enabled: false }),
+  });
+  expect(disabled.ok).toBe(true);
+  for (const route of ['/api/mcp/messages', '/api/mcp/sse']) {
+    const resources = (await rpc(route, 'resources/list')).result.resources as Array<{ name: string; uri: string }>;
+    expect(resources.filter(resource => resource.uri === 'fixture://shared/doc').map(resource => resource.name)).toEqual(['beta__other']);
+    expect((await rpc(route, 'resources/read', { uri: 'fixture://shared/doc' })).result.contents[0].text).toBe('beta-shared-content');
+    expect((await rpc(route, 'resources/read', { uri: 'fixture://alpha/only' })).error.code).toBe(-32602);
+    expect((await rpc(route, 'prompts/get', { name: 'alpha__greet', arguments: { who: 'Ada' } })).error.code).toBe(-32602);
+    expect((await rpc(route, 'prompts/get', { name: 'beta__greet', arguments: { who: 'Ada' } })).result.messages[0].content.text).toBe('beta:greet:Ada');
+  }
+
+  const enabled = await fetch(`${g.url}/api/v1/servers/alpha`, {
+    method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ enabled: true }),
+  });
+  expect(enabled.ok).toBe(true);
+  await delay(100);
+  await stop(g.child);
+  const persisted = JSON.parse(fs.readFileSync(path.join(g.dir, 'state.json'), 'utf8'));
+  persisted.servers.find((server: any) => server.id === 'alpha').state = 'quarantined';
+  fs.writeFileSync(path.join(g.dir, 'state.json'), JSON.stringify(persisted));
+  await g.start();
+  const state: any = await (await fetch(`${g.url}/api/v1/state`)).json();
+  expect(state.data.servers.find((server: any) => server.id === 'alpha').state).toBe('quarantined');
+  for (const route of ['/api/mcp/messages', '/api/mcp/sse']) {
+    const resources = (await rpc(route, 'resources/list')).result.resources as Array<{ name: string; uri: string }>;
+    expect(resources.filter(resource => resource.uri === 'fixture://shared/doc').map(resource => resource.name)).toEqual(['beta__other']);
+    expect((await rpc(route, 'resources/read', { uri: 'fixture://shared/doc' })).result.contents[0].text).toBe('beta-shared-content');
+  }
+  expect(g.logs().includes('private-prompt-description')).toBe(false);
+  expect(g.logs().includes('resource-uri-private-description')).toBe(false);
+  expect(g.logs().includes(token)).toBe(false);
+});
