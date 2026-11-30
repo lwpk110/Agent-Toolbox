@@ -1,3 +1,4 @@
+import type { DownstreamProgress, ProgressFactory } from './mcpProgress';
 import { validatedCapabilities } from './capabilityMetadata';
 import { guardedFetch } from './outboundUrlGuard';
 import { spawn, type ChildProcessWithoutNullStreams } from 'child_process';
@@ -44,6 +45,7 @@ interface PendingRequest {
   resolve: (value: JsonRpcResponse) => void;
   reject: (reason: Error) => void;
   timer: NodeJS.Timeout;
+  progress?: DownstreamProgress;
 }
 
 class StdioMcpConnection {
@@ -126,7 +128,11 @@ class StdioMcpConnection {
     } catch {
       return;
     }
-    if (typeof parsed.id === 'number') {
+    if (parsed && typeof parsed === 'object' && !('id' in parsed)) {
+      for (const pending of this.pending.values()) relayProgress(parsed, pending.progress);
+      return;
+    }
+    if (typeof parsed?.id === 'number') {
       const pending = this.pending.get(parsed.id);
       if (pending) {
         clearTimeout(pending.timer);
@@ -144,7 +150,7 @@ class StdioMcpConnection {
     }
   }
 
-  public request(method: string, params?: Record<string, unknown>, timeoutMs = 15000): Promise<JsonRpcResponse> {
+  public request(method: string, params?: Record<string, unknown>, timeoutMs = 15000, progress?: DownstreamProgress): Promise<JsonRpcResponse> {
     this.ensureProcess();
     if (!this.child || !this.child.stdin.writable) {
       return Promise.reject(new Error(`Downstream "${this.serverId}" stdin is not writable.`));
@@ -164,7 +170,7 @@ class StdioMcpConnection {
         reject(new Error(`Downstream "${this.serverId}" timed out after ${timeoutMs}ms on ${method}.`));
       }, timeoutMs);
 
-      this.pending.set(id, { resolve, reject, timer });
+      this.pending.set(id, { resolve, reject, timer, progress });
       this.child!.stdin.write(`${payload}\n`, (err) => {
         if (err) {
           clearTimeout(timer);
@@ -236,36 +242,63 @@ class StdioMcpConnection {
   }
 }
 
-async function parseHttpMcpResponse(res: Response): Promise<JsonRpcResponse> {
-  const contentType = res.headers.get('content-type') || '';
-  const text = await res.text();
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status}: ${text.slice(0, 240)}`);
-  }
+function relayProgress(message: any, progress?: DownstreamProgress): void {
+  if (!progress || !message || typeof message !== 'object' || 'id' in message
+    || message.method !== 'notifications/progress' || message.params?.progressToken !== progress.token) return;
+  try { progress.onNotification(message); } catch { /* Progress must not fail the call. */ }
+}
 
-  if (contentType.includes('text/event-stream')) {
-    const lines = text.split(/\r?\n/);
-    for (const line of lines) {
-      if (line.startsWith('data:')) {
-        const jsonPart = line.slice(5).trim();
-        if (!jsonPart) continue;
-        try {
-          const parsed = JSON.parse(jsonPart) as JsonRpcResponse;
-          if (parsed.id !== undefined || parsed.result !== undefined || parsed.error !== undefined) {
-            return parsed;
-          }
-        } catch {
-          // continue scanning SSE events
+async function parseHttpMcpResponse(res: Response, requestId: number, progress?: DownstreamProgress): Promise<JsonRpcResponse> {
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  if (res.headers.get('content-type')?.includes('text/event-stream') && res.body) {
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let data: string[] = [];
+    const event = (): JsonRpcResponse | undefined => {
+      if (!data.length) return;
+      const raw = data.join('\n');
+      data = [];
+      let parsed: any;
+      try { parsed = JSON.parse(raw); } catch { return; }
+      if (!parsed || typeof parsed !== 'object') return;
+      if ('id' in parsed) {
+        if (parsed.id === requestId && ('result' in parsed || 'error' in parsed)) return parsed;
+        return;
+      }
+      relayProgress(parsed, progress);
+    };
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
+        let newline: number;
+        while ((newline = buffer.indexOf('\n')) !== -1) {
+          const line = buffer.slice(0, newline).replace(/\r$/, '');
+          buffer = buffer.slice(newline + 1);
+          if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''));
+          else if (line === '') { const result = event(); if (result) return result; }
+        }
+        if (done) {
+          if (buffer.startsWith('data:')) data.push(buffer.slice(5).trimStart());
+          const result = event();
+          if (result) return result;
+          break;
         }
       }
+      throw new Error('SSE response did not contain a JSON-RPC payload.');
+    } finally {
+      await reader.cancel().catch(() => {});
+      reader.releaseLock();
     }
-    throw new Error('SSE response did not contain a JSON-RPC payload.');
   }
-
-  if (!text.trim()) {
-    return { jsonrpc: '2.0', result: {} };
+  const text = await res.text();
+  if (!text.trim()) return { jsonrpc: '2.0', result: {} };
+  const parsed = JSON.parse(text);
+  if (!parsed || typeof parsed !== 'object' || parsed.id !== requestId || !('result' in parsed || 'error' in parsed)) {
+    throw new Error('HTTP response did not contain the matching JSON-RPC response.');
   }
-  return JSON.parse(text) as JsonRpcResponse;
+  return parsed as JsonRpcResponse;
 }
 
 class HttpMcpSession {
@@ -284,7 +317,8 @@ class HttpMcpSession {
   public async request(
     method: string,
     params?: Record<string, unknown>,
-    timeoutMs = 15000
+    timeoutMs = 15000,
+    progress?: DownstreamProgress
   ): Promise<JsonRpcResponse> {
     const id = this.nextId++;
     const controller = new AbortController();
@@ -309,13 +343,13 @@ class HttpMcpSession {
           ...(params !== undefined ? { params } : {}),
         }),
         signal: controller.signal,
-      }, { allowPrivateNetwork: this.allowPrivateNetwork });
+      }, { allowPrivateNetwork: this.allowPrivateNetwork }, Boolean(progress));
 
       const returnedSid = res.headers.get('mcp-session-id');
       if (returnedSid) {
         this.sessionId = returnedSid;
       }
-      return await parseHttpMcpResponse(res);
+      return await parseHttpMcpResponse(res, id, progress);
     } finally {
       clearTimeout(timer);
     }
@@ -482,18 +516,24 @@ export class DownstreamPool {
     remoteToolName: string,
     args: Record<string, unknown>,
     resolvedEnv: Record<string, string>,
-    resolvedHeaders: Record<string, string>
+    resolvedHeaders: Record<string, string>,
+    startProgress?: DownstreamProgress | ProgressFactory
   ): Promise<DownstreamCallResult> {
     const start = Date.now();
     let res: JsonRpcResponse;
+    const timeoutMs = Number(process.env.TOOLBOX_DOWNSTREAM_TIMEOUT_MS) || 30000;
     if (server.protocol === 'stdio') {
       const conn = this.getStdioConnection(server, resolvedEnv);
       await conn.ensureInitialized();
-      res = await conn.request('tools/call', { name: remoteToolName, arguments: args }, 30000);
+      const progress = typeof startProgress === 'function' ? startProgress() : startProgress;
+      const params = { name: remoteToolName, arguments: args, ...(progress ? { _meta: { progressToken: progress.token } } : {}) };
+      res = await conn.request('tools/call', params, timeoutMs, progress);
     } else {
       const session = this.getHttpSession(server, resolvedHeaders);
       await session.ensureInitialized();
-      res = await session.request('tools/call', { name: remoteToolName, arguments: args }, 30000);
+      const progress = typeof startProgress === 'function' ? startProgress() : startProgress;
+      const params = { name: remoteToolName, arguments: args, ...(progress ? { _meta: { progressToken: progress.token } } : {}) };
+      res = await session.request('tools/call', params, timeoutMs, progress);
     }
 
     const latencyMs = Math.max(1, Date.now() - start);

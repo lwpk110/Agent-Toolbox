@@ -1,3 +1,4 @@
+import type { DownstreamProgress, ProgressFactory } from './mcpProgress';
 import { validatedCapabilities } from './capabilityMetadata';
 import { mapDiscoveredPrompts, mapDiscoveredResourceTemplates, mapDiscoveredResources } from './downstreamPool';
 import type { McpPrompt, McpResource, McpResourceTemplate } from '../types/toolbox';
@@ -19,7 +20,7 @@ class StdioSession {
   private child: ChildProcessWithoutNullStreams;
   private sequence = 0;
   private failed?: RpcError;
-  private pending = new Map<number, { resolve: (result: any) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }>();
+  private pending = new Map<number, { resolve: (result: any) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout>; progress?: DownstreamProgress }>();
   private resourceList = false;
   private resourceTemplateList = false;
   private promptList = false;
@@ -51,6 +52,12 @@ class StdioSession {
           onToolsChanged();
           return;
         }
+        if (msg.jsonrpc === '2.0' && !('id' in msg) && msg.method === 'notifications/progress') {
+          for (const entry of this.pending.values()) {
+            if (entry.progress && entry.progress.token === msg.params?.progressToken) entry.progress.onNotification(msg);
+          }
+          return;
+        }
         const p = this.pending.get(msg.id);
         if (!p) return;
         if (msg.jsonrpc !== '2.0' || (!('result' in msg) && !msg.error)) { fail('invalid JSON-RPC response'); return; }
@@ -73,7 +80,7 @@ class StdioSession {
     }).catch(error => { fail(`handshake failed: ${String(error)}`); throw this.failed; });
   }
 
-  request(method: string, params: unknown): Promise<any> {
+  request(method: string, params: unknown, progress?: DownstreamProgress): Promise<any> {
     if (this.failed) return Promise.reject(this.failed);
     const id = ++this.sequence;
     return new Promise((resolve, reject) => {
@@ -82,7 +89,7 @@ class StdioSession {
         reject(new RpcError(-32006, `Downstream timeout: ${method}`));
         this.close();
       }, Number(process.env.TOOLBOX_DOWNSTREAM_TIMEOUT_MS) || 30000);
-      this.pending.set(id, { resolve, reject, timer });
+      this.pending.set(id, { resolve, reject, timer, progress });
       this.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
     });
   }
@@ -182,8 +189,12 @@ export class DownstreamMcp {
     }
   }
 
-  async call(server: McpServer, name: string, args: Record<string, unknown>) {
-    const result = await (await this.session(server)).request('tools/call', { name, arguments: args });
+  async call(server: McpServer, name: string, args: Record<string, unknown>, startProgress?: ProgressFactory) {
+    const session = await this.session(server);
+    const progress = startProgress?.();
+    const result = await session.request('tools/call', { name, arguments: args,
+      ...(progress ? { _meta: { progressToken: progress.token } } : {}),
+    }, progress);
     if (!Array.isArray(result?.content)) throw new RpcError(-32006, 'Invalid downstream tools/call result');
     return result;
   }

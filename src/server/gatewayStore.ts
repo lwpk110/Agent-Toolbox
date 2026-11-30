@@ -1,3 +1,4 @@
+import type { ProgressFactory } from './mcpProgress';
 import { TOOLBOX_MCP_INSTRUCTIONS } from './mcpInstructions';
 import { validatedCapabilities } from './capabilityMetadata';
 import { uriTemplateMatches } from './uriTemplateMatcher';
@@ -3382,7 +3383,7 @@ export class GatewayStore {
     }
   }
 
-  public async callDownstream(name: string, args: Record<string, unknown>) {
+  public async callDownstream(name: string, args: Record<string, unknown>, progress?: ProgressFactory) {
     const server = this.servers.find(s => s.tools.some(t => t.name === name));
     if (!server) throw new RpcError(-32006, 'No real downstream connected for this tool');
     if (server.origin === 'demo' || (server.origin === 'fixture' && !this.visibility.showFixtures)) throw new RpcError(-32602, 'Tool is hidden by data visibility settings');
@@ -3392,14 +3393,14 @@ export class GatewayStore {
       const secrets = this.resolveServerSecrets(server);
       if (!secrets.ok) throw new RpcError(-32004, 'Required vault secret missing');
       try {
-        const remoteRes = await downstreamPool.callTool(server, remoteName, args, secrets.env, secrets.headers);
+        const remoteRes = await downstreamPool.callTool(server, remoteName, args, secrets.env, secrets.headers, progress);
         return { content: remoteRes.content, isError: remoteRes.isError };
       } catch (error) {
         if (error instanceof RpcError) throw error;
         throw new RpcError(-32006, String(error));
       }
     }
-    return this.downstream.call(server, remoteName, args);
+    return this.downstream.call(server, remoteName, args, progress);
   }
 
   private throwQuarantineError(server: McpServer, toolName: string): never {

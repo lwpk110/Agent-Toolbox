@@ -1614,6 +1614,20 @@ function resolveMcpRequestHost(req: express.Request, sessionHost?: string): stri
   return normalizeMcpHostName(requested);
 }
 
+// Progress has a dedicated session registry; gateway-event remains list_changed only.
+const mcpProgressStreams = new Map<string, Set<express.Response>>();
+function sendMcpProgress(sessionId: string | undefined, notification: unknown): boolean {
+  if (!sessionId) return false;
+  let sent = false;
+  for (const stream of mcpProgressStreams.get(sessionId) || []) {
+    if (!stream.destroyed && !stream.writableEnded) {
+      stream.write(`event: message\ndata: ${JSON.stringify(notification)}\n\n`);
+      sent = true;
+    }
+  }
+  return sent;
+}
+
 function attachMcpNotificationStream(req: express.Request, res: express.Response, sendEndpointEvent: boolean) {
   const hostName = resolveMcpRequestHost(req);
   gatewayStore.recordHostHeartbeat(hostName, { sessionDelta: 1 });
@@ -1637,10 +1651,21 @@ function attachMcpNotificationStream(req: express.Request, res: express.Response
     }
   };
   gatewayStore.events.on('gateway-event', onEvent);
+  const sessionId = req.get('mcp-session-id');
+  if (sessionId) {
+    const streams = mcpProgressStreams.get(sessionId) || new Set<express.Response>();
+    streams.add(res);
+    mcpProgressStreams.set(sessionId, streams);
+  }
   const keepalive = setInterval(() => res.write(': ping\n\n'), 25000);
   req.on('close', () => {
     clearInterval(keepalive);
     gatewayStore.events.off('gateway-event', onEvent);
+    if (sessionId) {
+      const streams = mcpProgressStreams.get(sessionId);
+      streams?.delete(res);
+      if (!streams?.size) mcpProgressStreams.delete(sessionId);
+    }
     gatewayStore.recordHostHeartbeat(hostName, { sessionDelta: -1 });
   });
 }
@@ -1668,11 +1693,36 @@ app.post('/api/mcp', async (req, res) => {
     ? incomingSession.trim()
     : crypto.randomUUID();
   const hostName = resolveMcpRequestHost(req, mcpClients.get(sessionId));
-  const response = await handleMcpMessage(req.body, { hostName, sessionId });
-  rememberMcpSession(req.body, response, sessionId, hostName);
+  const cleanups: Array<() => void> = [];
+  let streaming = false;
   res.setHeader('Mcp-Session-Id', sessionId);
-  if (response === null) res.status(202).end();
-  else res.json(response);
+  const cleanup = () => { for (const close of cleanups.splice(0)) close(); };
+  res.on('close', cleanup);
+  try {
+    const response = await handleMcpMessage(req.body, { hostName, sessionId,
+      onResponseWritten: close => cleanups.push(close),
+      startProgress: () => {
+        if (!res.destroyed) {
+          streaming = true;
+          res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+          res.setHeader('Cache-Control', 'no-cache');
+          res.flushHeaders();
+        }
+        return notification => {
+          if (res.destroyed || res.writableEnded) return false;
+          res.write(`event: message\ndata: ${JSON.stringify(notification)}\n\n`);
+          return true;
+        };
+      },
+    });
+    rememberMcpSession(req.body, response, sessionId, hostName);
+    if (streaming) {
+      res.write(`event: message\ndata: ${JSON.stringify(response)}\n\n`);
+      cleanup();
+      res.end();
+    } else if (response === null) res.status(202).end();
+    else res.json(response);
+  } finally { cleanup(); }
 });
 
 app.delete('/api/mcp', (_req, res) => {
@@ -1686,13 +1736,21 @@ app.get('/api/mcp/sse', (req, res) => {
 app.post(['/api/mcp/messages', '/api/mcp/sse'], async (req, res) => {
   const sessionId = req.get('mcp-session-id') || undefined;
   const hostName = resolveMcpRequestHost(req, sessionId ? mcpClients.get(sessionId) : undefined);
-  const response = await handleMcpMessage(req.body, { hostName, sessionId });
-  const initializedSessionId = crypto.randomUUID();
-  if (rememberMcpSession(req.body, response, initializedSessionId, hostName)) {
-    res.setHeader('mcp-session-id', initializedSessionId);
-  }
-  if (response === null) res.status(202).end();
-  else res.json(response);
+  const cleanups: Array<() => void> = [];
+  const cleanup = () => { for (const close of cleanups.splice(0)) close(); };
+  res.on('close', cleanup);
+  try {
+    const response = await handleMcpMessage(req.body, { hostName, sessionId,
+      onResponseWritten: close => cleanups.push(close),
+      startProgress: () => notification => sendMcpProgress(sessionId, notification),
+    });
+    const initializedSessionId = crypto.randomUUID();
+    if (rememberMcpSession(req.body, response, initializedSessionId, hostName)) {
+      res.setHeader('mcp-session-id', initializedSessionId);
+    }
+    if (response === null) res.status(202).end();
+    else res.json(response);
+  } finally { cleanup(); }
 });
 
 /* ---------- Engineering Docs & Prototype Routes ---------- */

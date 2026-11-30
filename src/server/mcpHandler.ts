@@ -1,3 +1,4 @@
+import { isProgressToken, type McpCallContext, type ProgressFactory } from './mcpProgress';
 import { executeMeta } from './mcpMetaExecutor';
 import { gatewayStore, type GatewayStore } from './gatewayStore';
 import { spawn } from 'node:child_process';
@@ -105,7 +106,8 @@ function validateArguments(value: unknown, schema: any, path = 'arguments'): voi
 }
 
 export function createMcpHandler(store: GatewayStore) {
-  return async function handle(msg: unknown, context: { hostName?: string; sessionId?: string } = {}): Promise<any> {
+  const occupied = new Map<string, Set<string | number>>();
+  return async function handle(msg: unknown, context: McpCallContext = {}): Promise<any> {
     if (Array.isArray(msg)) {
       if (!msg.length) return rpcError(null, -32600, 'Invalid Request');
       const results = [];
@@ -123,6 +125,43 @@ export function createMcpHandler(store: GatewayStore) {
     const started = Date.now();
     const hostName = context.hostName || msg.params?.clientInfo?.name || 'Unknown Host';
     let response: any;
+    let mintedToken: string | undefined;
+    let active = true;
+    let release: (() => void) | undefined;
+    let progress: ProgressFactory | undefined;
+    const hostToken = msg.method === 'tools/call' ? msg.params?._meta?.progressToken : undefined;
+    if (isProgressToken(hostToken)) {
+      // Requests without a session have private ownership, never a shared host-name bucket.
+      const key = context.sessionId || crypto.randomUUID();
+      const tokens = occupied.get(key) || new Set<string | number>();
+      if (!tokens.has(hostToken)) {
+        tokens.add(hostToken);
+        occupied.set(key, tokens);
+        release = () => {
+          active = false;
+          tokens.delete(hostToken);
+          if (!tokens.size) occupied.delete(key);
+        };
+        context.onResponseWritten?.(release);
+        progress = () => {
+          mintedToken = crypto.randomUUID();
+          const send = context.startProgress?.();
+          let last = -Infinity;
+          return { token: mintedToken, onNotification: notification => {
+            if (!active || notification?.jsonrpc !== '2.0' || 'id' in notification
+              || notification.method !== 'notifications/progress') return;
+            const params = notification.params;
+            if (!params || params.progressToken !== mintedToken || typeof params.progress !== 'number'
+              || !(params.progress > last)) return;
+            const clean = { progressToken: hostToken, progress: params.progress,
+              ...(typeof params.total === 'number' ? { total: params.total } : {}),
+              ...(typeof params.message === 'string' ? { message: store.redactSensitiveText(params.message) } : {}),
+            };
+            if (send?.({ jsonrpc: '2.0', method: 'notifications/progress', params: clean })) last = params.progress;
+          } };
+        };
+      }
+    }
     try {
       if (msg.params !== undefined && !isObject(msg.params)) {
         throw new RpcError(-32602, msg.method === 'completion/complete' ? 'Invalid completion/complete params' : 'Invalid params');
@@ -197,7 +236,7 @@ export function createMcpHandler(store: GatewayStore) {
           const skillTool = Boolean(matchingSkill);
           const actual: any = isReservedToolboxName(name) ? executeMeta(store, name, args, hostName) : skillTool
             ? await executeSkillTool(store, name, args, hostName)
-            : await store.callDownstream(name, args);
+            : await store.callDownstream(name, args, progress);
           result = { content: [{ type: 'text', text: store.redactSensitiveText(typeof actual === 'string' ? actual : JSON.stringify(actual)) }], ...(actual?.isError ? { isError: true } : {}) };
           break;
         }
@@ -207,7 +246,12 @@ export function createMcpHandler(store: GatewayStore) {
     } catch (error) {
       response = rpcError(msg.id, error instanceof RpcError ? error.code : -32603, error instanceof Error ? error.message : String(error), error instanceof RpcError ? error.data : undefined);
     }
-    if (msg.method === 'tools/call') store.recordMcpCall(hostName, msg, response, started);
+    if (msg.method === 'tools/call') {
+      // A downstream can echo its token in a result. Keep that ephemeral value out of audit/state.
+      const auditResponse = mintedToken ? JSON.parse(JSON.stringify(response).split(mintedToken).join('[REDACTED_BY_TOOLBOX]')) : response;
+      store.recordMcpCall(hostName, msg, auditResponse, started);
+    }
+    if (!context.onResponseWritten) release?.();
     return response;
   };
 }
