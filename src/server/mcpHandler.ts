@@ -253,6 +253,10 @@ export function createMcpHandler(store: GatewayStore) {
           const definition = store.getMcpTool(name, hostName);
           const schema = definition.inputSchema as any;
           validateArguments(args, schema);
+          if (!isReservedToolboxName(name) && store.isMiddlewareEnabled('redact')
+            && store.containsSensitiveText(JSON.stringify(args))) {
+            throw new RpcError(-32007, 'Tool call blocked: secret detected in arguments');
+          }
           if (!isReservedToolboxName(name) && store.requiresHitlApproval(definition)) {
             const approval = store.createHitlHold({ toolName: name, args, host: hostName, sessionId: context.sessionId });
             const decision = await store.awaitHitlDecision(approval);
@@ -268,7 +272,13 @@ export function createMcpHandler(store: GatewayStore) {
           const actual: any = isReservedToolboxName(name) ? executeMeta(store, name, args, hostName) : skillTool
             ? await executeSkillTool(store, name, args, hostName)
             : await store.callDownstream(name, args, progress);
-          result = { content: [{ type: 'text', text: store.redactSensitiveText(typeof actual === 'string' ? actual : JSON.stringify(actual)) }], ...(actual?.isError ? { isError: true } : {}) };
+          const responseText = typeof actual === 'string' ? actual : JSON.stringify(actual);
+          const redactRule = store.getSnapshot().middleware.find(rule => rule.id === 'redact');
+          if (store.isMiddlewareEnabled('redact') && redactRule?.config?.responsePolicy === 'reject'
+            && !isReservedToolboxName(name) && store.containsSensitiveText(responseText)) {
+            throw new RpcError(-32008, 'Tool call blocked: secret detected in response');
+          }
+          result = { content: [{ type: 'text', text: store.redactSensitiveText(responseText) }], ...(actual?.isError ? { isError: true } : {}) };
           break;
         }
         default: throw new RpcError(-32601, `Method not found: ${msg.method}`);

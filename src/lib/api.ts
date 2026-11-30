@@ -93,7 +93,7 @@ export const api = {
       body: JSON.stringify({ enabled }),
     }).then((r) => r.data),
 
-  updateMiddlewareConfig: (id: MiddlewareId, config: { maxTokensPerTurn?: number }) =>
+  updateMiddlewareConfig: (id: MiddlewareId, config: { maxTokensPerTurn?: number; responsePolicy?: 'redact' | 'reject' }) =>
     requestJson<{ ok: true; data: GatewayStateSnapshot }>(`/api/v1/middleware/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       body: JSON.stringify({ config }),

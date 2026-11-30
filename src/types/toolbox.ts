@@ -32,6 +32,7 @@ export interface MiddlewareRule {
   config?: {
     maxTokensPerTurn?: number;
     customPatterns?: string[];
+    responsePolicy?: 'redact' | 'reject';
   };
 }
 

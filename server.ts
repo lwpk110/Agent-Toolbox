@@ -1310,11 +1310,20 @@ app.patch('/api/v1/middleware/:id', (req, res) => {
     sendErr(res, 400, 'INVALID_MIDDLEWARE', '请提供开关状态或配置参数。');
     return;
   }
+  if (id === 'redact' && config && typeof config === 'object'
+    && config.responsePolicy !== undefined && config.responsePolicy !== 'redact' && config.responsePolicy !== 'reject') {
+    sendErr(res, 400, 'INVALID_MIDDLEWARE', '无效的 responsePolicy。');
+    return;
+  }
   if (typeof enabled === 'boolean') {
     gatewayStore.toggleMiddleware(id, enabled);
   }
   if (config && typeof config === 'object' && typeof config.maxTokensPerTurn === 'number') {
     gatewayStore.updateMiddlewareConfig(id, { maxTokensPerTurn: config.maxTokensPerTurn });
+  }
+  if (id === 'redact' && config && typeof config === 'object'
+    && (config.responsePolicy === 'redact' || config.responsePolicy === 'reject')) {
+    gatewayStore.updateMiddlewareConfig(id, { responsePolicy: config.responsePolicy });
   }
   sendOk(res, gatewayStore.getSnapshot());
 });

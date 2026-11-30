@@ -29,6 +29,8 @@ Agent-Toolbox 由一个 Express 进程提供 React 控制台、REST API、服务
 
 前端通过 `GET /api/v1/state` 拉取快照，通过 `/api/v1/*` 提交变更，并订阅 `GET /api/v1/events`。Express 将业务操作交给 `GatewayStore`，并把它发出的事件转为 SSE。
 
+MCP `tools/call` 在转发前会按 `redact` 规则拦截参数中的密钥；返回默认打码，也可把 `redact` 的 `responsePolicy` 配成 `reject`。
+
 ## 接口速查
 
 | 请求 | 用途 |

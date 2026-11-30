@@ -659,6 +659,7 @@ export class GatewayStore {
       description: '返回内容里的密钥自动打码',
       enabled: true,
       order: 4,
+      config: { responsePolicy: 'redact' },
     },
     {
       id: 'budget',
@@ -2048,13 +2049,16 @@ export class GatewayStore {
 
   public updateMiddlewareConfig(
     id: MiddlewareId,
-    config: { maxTokensPerTurn?: number }
+    config: { maxTokensPerTurn?: number; responsePolicy?: 'redact' | 'reject' }
   ): MiddlewareRule | null {
     const rule = this.middleware.find((m) => m.id === id);
     if (!rule) return null;
     if (typeof config.maxTokensPerTurn === 'number') {
       const clamped = Math.max(1000, Math.min(32000, Math.round(config.maxTokensPerTurn)));
       rule.config = { ...(rule.config || {}), maxTokensPerTurn: clamped };
+    }
+    if (id === 'redact' && config.responsePolicy) {
+      rule.config = { ...(rule.config || {}), responsePolicy: config.responsePolicy };
     }
     this.markDirty();
     this.emitEvent('middleware.changed', { id, config: rule.config });
@@ -3188,6 +3192,22 @@ export class GatewayStore {
       }
     }
     return output;
+  }
+
+  public containsSensitiveText(raw: string): boolean {
+    for (const pattern of REDACTION_PATTERNS) {
+      pattern.lastIndex = 0;
+      if (pattern.test(raw)) return true;
+    }
+    for (const enc of this.encryptedSecrets.values()) {
+      try {
+        const plain = decryptSecret(enc, this.persistence.vaultKey);
+        if (plain.length >= 8 && raw.includes(plain)) return true;
+      } catch {
+        // Ignore decryption failure on rotated key
+      }
+    }
+    return false;
   }
 
   public updateSyncConfig(input: { repo?: string; branch?: string; secretRef?: string }): SyncStatus {
