@@ -4246,24 +4246,69 @@ export class GatewayStore {
     return [...metaTools, ...pinnedTools, ...mountedSkillTools];
   }
 
-  public getResourcesListForMcp(): McpResource[] {
+  private getResourceEntriesForMcp(): Array<{ server: McpServer; resource: McpResource }> {
     const seenUris = new Set<string>();
     return this.servers
-      .filter((s) => s.enabled && s.state !== 'quarantined')
-      .flatMap((s) => validatedCapabilities(s.id, 'resource', s.resources ?? []).filter(resource => {
+      .filter((s) => s.enabled && s.state !== 'quarantined' && this.isOriginVisible(s.origin))
+      .flatMap(server => validatedCapabilities(server.id, 'resource', server.resources ?? []).flatMap(resource => {
         if (seenUris.has(resource.uri)) {
-          console.warn(`[mcp] service ${JSON.stringify(s.id)} resource omitted: uri conflict`);
-          return false;
+          console.warn(`[mcp] service ${JSON.stringify(server.id)} resource omitted: uri conflict`);
+          return [];
         }
         seenUris.add(resource.uri);
-        return true;
+        return [{ server, resource }];
       }));
   }
 
-  public getPromptsListForMcp(): McpPrompt[] {
+  public getResourcesListForMcp(): McpResource[] {
+    return this.getResourceEntriesForMcp().map(entry => entry.resource);
+  }
+
+  private getPromptEntriesForMcp(): Array<{ server: McpServer; prompt: McpPrompt }> {
     return this.servers
-      .filter((s) => s.enabled && s.state !== 'quarantined')
-      .flatMap((s) => validatedCapabilities(s.id, 'prompt', s.prompts ?? []));
+      .filter((s) => s.enabled && s.state !== 'quarantined' && this.isOriginVisible(s.origin))
+      .flatMap(server => validatedCapabilities(server.id, 'prompt', server.prompts ?? []).map(prompt => ({ server, prompt })));
+  }
+
+  public getPromptsListForMcp(): McpPrompt[] {
+    return this.getPromptEntriesForMcp().map(entry => entry.prompt);
+  }
+
+  public async readMcpResource(uri: string) {
+    const entry = this.getResourceEntriesForMcp().find(item => item.resource.uri === uri);
+    if (!entry) throw new RpcError(-32602, `Resource is not listed: ${uri}`);
+    const { server } = entry;
+    if (server.protocol === 'stdio') return this.downstream.readResource(server, uri);
+    const secrets = this.resolveServerSecrets(server);
+    if (!secrets.ok) throw new RpcError(-32004, 'Required vault secret missing');
+    let response;
+    try {
+      response = await downstreamPool.readResource(server, uri, secrets.env, secrets.headers);
+    } catch (error) {
+      if (error instanceof RpcError) throw error;
+      throw new RpcError(-32006, `Downstream ${server.id} unavailable`);
+    }
+    if (response.error) throw new RpcError(response.error.code, response.error.message);
+    return response.result;
+  }
+
+  public async getMcpPrompt(name: string, args?: Record<string, unknown>) {
+    const entry = this.getPromptEntriesForMcp().find(item => item.prompt.name === name);
+    if (!entry) throw new RpcError(-32602, `Prompt is not listed: ${name}`);
+    const { server } = entry;
+    const originalName = name.slice(this.servicePrefix(server.id).length);
+    if (server.protocol === 'stdio') return this.downstream.getPrompt(server, originalName, args);
+    const secrets = this.resolveServerSecrets(server);
+    if (!secrets.ok) throw new RpcError(-32004, 'Required vault secret missing');
+    let response;
+    try {
+      response = await downstreamPool.getPrompt(server, originalName, args, secrets.env, secrets.headers);
+    } catch (error) {
+      if (error instanceof RpcError) throw error;
+      throw new RpcError(-32006, `Downstream ${server.id} unavailable`);
+    }
+    if (response.error) throw new RpcError(response.error.code, response.error.message);
+    return response.result;
   }
 
   public async callMcpTool(

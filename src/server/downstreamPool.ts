@@ -491,6 +491,40 @@ export class DownstreamPool {
     };
   }
 
+  public async readResource(
+    server: McpServer,
+    uri: string,
+    resolvedEnv: Record<string, string>,
+    resolvedHeaders: Record<string, string>
+  ): Promise<JsonRpcResponse> {
+    if (server.protocol === 'stdio') {
+      const conn = this.getStdioConnection(server, resolvedEnv);
+      await conn.ensureInitialized();
+      return conn.request('resources/read', { uri }, 30000);
+    }
+    const session = this.getHttpSession(server, resolvedHeaders);
+    await session.ensureInitialized();
+    return session.request('resources/read', { uri }, 30000);
+  }
+
+  public async getPrompt(
+    server: McpServer,
+    name: string,
+    args: Record<string, unknown> | undefined,
+    resolvedEnv: Record<string, string>,
+    resolvedHeaders: Record<string, string>
+  ): Promise<JsonRpcResponse> {
+    const params = { name, ...(args === undefined ? {} : { arguments: args }) };
+    if (server.protocol === 'stdio') {
+      const conn = this.getStdioConnection(server, resolvedEnv);
+      await conn.ensureInitialized();
+      return conn.request('prompts/get', params, 30000);
+    }
+    const session = this.getHttpSession(server, resolvedHeaders);
+    await session.ensureInitialized();
+    return session.request('prompts/get', params, 30000);
+  }
+
   public disconnect(serverId: string): void {
     const stdio = this.stdioConnections.get(serverId);
     if (stdio) {

@@ -163,6 +163,14 @@ export class DownstreamMcp {
     return result;
   }
 
+  async readResource(server: McpServer, uri: string) {
+    return (await this.session(server)).request('resources/read', { uri });
+  }
+
+  async getPrompt(server: McpServer, name: string, args?: Record<string, unknown>) {
+    return (await this.session(server)).request('prompts/get', { name, ...(args === undefined ? {} : { arguments: args }) });
+  }
+
   reconcile(servers: McpServer[]) {
     for (const [id, entry] of this.sessions) {
       if (!servers.some(s => s.id === id && s.enabled && s.protocol === 'stdio' && s.connectOnStart !== false)) {
