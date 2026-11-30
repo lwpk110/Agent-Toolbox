@@ -1,4 +1,4 @@
-# ADR-012：多端桌面客户端与 Web 共享架构（Rust / Tauri v2）
+# ADR-013：多端桌面客户端与 Web 共享架构（Rust / Tauri v2）
 
 - **状态**：`Accepted`
 - **日期**：2026-12-01
