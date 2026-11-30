@@ -1,5 +1,6 @@
 // Validate at every adoption boundary. Diagnostics deliberately contain no downstream fields.
-type CapabilityKind = 'tool' | 'resource' | 'prompt';
+import { isValidUriTemplate } from './uriTemplateMatcher';
+type CapabilityKind = 'tool' | 'resource' | 'resourceTemplate' | 'prompt';
 type Metadata = Record<string, unknown>;
 const object = (value: unknown): value is Metadata => value !== null && typeof value === 'object' && !Array.isArray(value);
 const name = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0 && !/[\s\x00-\x1f\x7f]/.test(value);
@@ -7,16 +8,20 @@ const optionalString = (value: unknown) => value === undefined || typeof value =
 
 function invalidReason(kind: CapabilityKind, item: unknown): string | undefined {
   if (!object(item)) return 'invalid object';
-  if (kind === 'resource' ? typeof item.name !== 'string' || !item.name.trim() : !name(item.name)) return 'invalid name';
+  if (kind === 'resource' || kind === 'resourceTemplate'
+    ? typeof item.name !== 'string' || !item.name.trim()
+    : !name(item.name)) return 'invalid name';
   if (!optionalString(item.description)) return 'invalid description';
-  if (kind === 'resource') {
+  if (kind === 'resource' || kind === 'resourceTemplate') {
     try {
-      if (typeof item.uri !== 'string' || !item.uri || /[\s\x00-\x1f\x7f]/.test(item.uri)) return 'invalid uri';
+      const uri = kind === 'resource' ? item.uri : item.uriTemplate;
+      if (typeof uri !== 'string' || !uri || /[\s\x00-\x1f\x7f]/.test(uri)) return kind === 'resource' ? 'invalid uri' : 'invalid uriTemplate';
       // URL parses absolute URIs including custom schemes; decodeURI rejects malformed escapes
       // which WHATWG URL intentionally preserves (for example fixture://host/%).
-      new URL(item.uri);
-      decodeURI(item.uri);
-    } catch { return 'invalid uri'; }
+      new URL(uri);
+      decodeURI(uri);
+      if (kind === 'resourceTemplate' && !isValidUriTemplate(uri)) return 'invalid uriTemplate';
+    } catch { return kind === 'resource' ? 'invalid uri' : 'invalid uriTemplate'; }
     if (!optionalString(item.mimeType)) return 'invalid mimeType';
   }
   if (kind === 'tool') {
@@ -42,7 +47,7 @@ export function validatedCapabilities<T>(serviceId: string, kind: CapabilityKind
   if (!Array.isArray(items)) return [];
   return items.filter(item => {
     const reason = invalidReason(kind, item);
-    if (reason) console.warn(`[mcp] service ${JSON.stringify(serviceId)} ${kind} omitted: ${reason}`);
+    if (reason) console.warn(`[mcp] service ${JSON.stringify(serviceId)} ${kind === 'resourceTemplate' ? 'resource template' : kind} omitted: ${reason}`);
     return !reason;
   });
 }

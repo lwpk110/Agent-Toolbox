@@ -1,6 +1,6 @@
 import { validatedCapabilities } from './capabilityMetadata';
-import { mapDiscoveredPrompts, mapDiscoveredResources } from './downstreamPool';
-import type { McpPrompt, McpResource } from '../types/toolbox';
+import { mapDiscoveredPrompts, mapDiscoveredResourceTemplates, mapDiscoveredResources } from './downstreamPool';
+import type { McpPrompt, McpResource, McpResourceTemplate } from '../types/toolbox';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { writeSync } from 'node:fs';
 import { createInterface } from 'node:readline';
@@ -21,6 +21,7 @@ class StdioSession {
   private failed?: RpcError;
   private pending = new Map<number, { resolve: (result: any) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }>();
   private resourceList = false;
+  private resourceTemplateList = false;
   private promptList = false;
   readonly ready: Promise<void>;
 
@@ -62,6 +63,7 @@ class StdioSession {
     }).then(result => {
       if (!result?.serverInfo || !result.capabilities || !['2025-06-18', '2025-03-26', '2024-11-05'].includes(result.protocolVersion)) throw new Error('invalid initialize response');
       this.resourceList = Boolean(result.capabilities.resources);
+      this.resourceTemplateList = Boolean(result.capabilities.resources);
       this.promptList = Boolean(result.capabilities.prompts);
       this.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
     }).catch(error => { fail(`handshake failed: ${String(error)}`); throw this.failed; });
@@ -82,6 +84,7 @@ class StdioSession {
   }
 
   listsResources() { return this.resourceList; }
+  listsResourceTemplates() { return this.resourceTemplateList; }
   listsPrompts() { return this.promptList; }
 
   // Optional lists must not disconnect the session on timeout or a malformed reply.
@@ -152,6 +155,18 @@ export class DownstreamMcp {
       const result = await session.requestOptional('prompts/list', {});
       if (result == null || typeof result !== 'object' || Array.isArray(result)) return undefined;
       return mapDiscoveredPrompts(result as Record<string, unknown>, server.id);
+    } catch {
+      return undefined;
+    }
+  }
+
+  async listResourceTemplates(server: McpServer): Promise<McpResourceTemplate[] | undefined> {
+    try {
+      const session = await this.session(server);
+      if (!session.listsResourceTemplates()) return undefined;
+      const result = await session.requestOptional('resources/templates/list', {});
+      if (result == null || typeof result !== 'object' || Array.isArray(result) || !Array.isArray(result.resourceTemplates)) return undefined;
+      return mapDiscoveredResourceTemplates(result as Record<string, unknown>, server.id);
     } catch {
       return undefined;
     }
