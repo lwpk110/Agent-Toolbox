@@ -9,6 +9,7 @@ import { createInterface } from 'node:readline';
 import type { McpServer } from '../types/toolbox';
 import { RpcError } from './rpcError';
 import { assertStdioServerAllowed } from './stdioCommandPolicy';
+import { createStdioTreeToken, killProcessTree } from './processTree';
 
 export interface DownstreamTool {
   name: string;
@@ -19,6 +20,9 @@ export interface DownstreamTool {
 
 class StdioSession {
   private child: ChildProcessWithoutNullStreams;
+  private childPid: number | null = null;
+  private treeToken = '';
+  private closing: Promise<void> | null = null;
   private sequence = 0;
   private failed?: RpcError;
   private pending = new Map<number, { resolve: (result: any) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout>; progress?: DownstreamProgress }>();
@@ -31,15 +35,20 @@ class StdioSession {
 
   constructor(server: McpServer, onDisconnect: () => void, onToolsChanged: () => void) {
     assertStdioServerAllowed(server);
+    this.treeToken = createStdioTreeToken(server.id);
     this.child = spawn(server.commandOrUrl, server.args || [], {
-      cwd: server.cwd, env: { ...(process.env.PATH ? { PATH: process.env.PATH } : {}), ...server.env }, stdio: ['pipe', 'pipe', 'pipe'], shell: false,
+      cwd: server.cwd,
+      env: { ...(process.env.PATH ? { PATH: process.env.PATH } : {}), ...server.env, TOOLBOX_STDIO_TREE: this.treeToken },
+      stdio: ['pipe', 'pipe', 'pipe'],
+      shell: false,
     });
+    this.childPid = this.child.pid ?? null;
     const fail = (reason: string) => {
       if (this.failed) return;
       this.failed = new RpcError(-32006, `Downstream ${server.id} unavailable: ${reason}`);
       for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(this.failed); }
       this.pending.clear();
-      this.child.kill();
+      void this.closeTree();
       onDisconnect();
     };
     this.child.on('error', error => fail(error.message));
@@ -123,7 +132,14 @@ class StdioSession {
     });
   }
 
-  close() { this.instructions = undefined; this.child.kill(); }
+  close(): void { void this.closeTree(); }
+
+  closeTree(): Promise<void> {
+    if (this.closing) return this.closing;
+    this.instructions = undefined;
+    this.closing = killProcessTree({ pid: this.child.pid ?? this.childPid, child: this.child, token: this.treeToken });
+    return this.closing;
+  }
 }
 
 export class DownstreamMcp {
@@ -231,9 +247,9 @@ export class DownstreamMcp {
     }
   }
 
-  close() {
+  close(): Promise<void> {
     const entries = [...this.sessions.values()];
     this.sessions.clear();
-    for (const { session } of entries) session.close();
+    return Promise.all(entries.map(({ session }) => session.closeTree())).then(() => undefined);
   }
 }

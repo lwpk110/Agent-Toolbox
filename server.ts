@@ -8,6 +8,7 @@ import zlib from 'node:zlib';
 import { handleMcpMessage, rpcError } from './src/server/mcpHandler';
 import fs from 'fs';
 import path from 'path';
+import net from 'node:net';
 import {
   countWorkspaceDocs,
   findWorkspaceDoc,
@@ -30,7 +31,7 @@ import {
   parseSkillFrontmatter,
 } from './src/server/gatewayStore';
 import { downstreamPool } from './src/server/downstreamPool';
-import { removeDaemonLockIfOwner, writeDaemonLock } from './src/server/daemonLock';
+import { getDaemonLockPath, removeDaemonLockIfOwner, writeDaemonLock } from './src/server/daemonLock';
 import {
   getCodexIntegrationStatus,
   installAgentToolboxToCodex,
@@ -44,7 +45,7 @@ if (process.argv.includes('--production')) {
 }
 
 const app = express();
-const PORT = Number(process.env.PORT || 3000);
+let PORT = Number(process.env.PORT || 3000);
 const ROOT_DIR = process.cwd();
 const DOCS_DIR = path.resolve(ROOT_DIR, 'docs');
 const SKILLS_DIR = path.resolve(ROOT_DIR, 'skills');
@@ -78,7 +79,7 @@ app.use(['/api/mcp', '/api/mcp/messages', '/api/mcp/sse'], (req, res, next) => {
 
 const consoleCodes = new Map<string, number>();
 const consoleSessions = new Set<string>();
-const consoleCookieName = `agent_toolbox_console_${PORT}`;
+let consoleCookieName = `agent_toolbox_console_${PORT}`;
 // Console checks precede body parsing and every management route.
 function consoleLocalRequest(req: express.Request): boolean {
   try {
@@ -2099,23 +2100,75 @@ async function startServer() {
     });
   }
 
-  const server = app.listen(PORT, BIND_ADDRESS, () => {
-    writeDaemonLock({
-      pid: process.pid,
-      port: PORT,
-      startedAt: new Date().toISOString(),
-      workspaceRoot: ROOT_DIR,
-    });
-    console.log(`Agent-Toolbox gateway & console listening on http://${BIND_ADDRESS}:${PORT}`);
-  });
-
-  const shutdown = () => {
-    downstreamPool.disconnectAll();
+  let currentServer: net.Server | undefined;
+  let shuttingDown = false;
+  let writtenLockPath: string | undefined;
+  const dropDaemonLock = () => {
     removeDaemonLockIfOwner(process.pid);
-    server.close(() => process.exit(0));
+    if (writtenLockPath) {
+      try { fs.unlinkSync(writtenLockPath); } catch { /* already removed */ }
+    }
+  };
+  const shutdown = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    dropDaemonLock();
+    void Promise.all([
+      downstreamPool.disconnectAll(),
+      gatewayStore.closeMcpConnections(),
+    ]).finally(() => {
+      dropDaemonLock();
+      if (!currentServer) {
+        process.exit(0);
+        return;
+      }
+      try { (currentServer as import('http').Server).closeAllConnections?.(); } catch { /* Node <18.2 has no closeAllConnections */ }
+      currentServer.close(() => process.exit(0));
+      setTimeout(() => process.exit(0), 500).unref();
+    });
   };
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
+  process.once('exit', dropDaemonLock);
+  process.once('beforeExit', dropDaemonLock);
+
+  const startListening = (port: number, attempt = 0) => {
+    const server = app.listen(port, BIND_ADDRESS, () => {
+      currentServer = server;
+      PORT = (server.address() as net.AddressInfo).port;
+      process.env.PORT = String(PORT);
+      consoleCookieName = `agent_toolbox_console_${PORT}`;
+      writeDaemonLock({
+        pid: process.pid,
+        port: PORT,
+        startedAt: new Date().toISOString(),
+        workspaceRoot: ROOT_DIR,
+      });
+      writtenLockPath = getDaemonLockPath();
+      console.log(`Agent-Toolbox gateway & console listening on http://${BIND_ADDRESS}:${PORT}`);
+    });
+    server.once('error', (error: NodeJS.ErrnoException) => {
+      if (error.code === 'EADDRINUSE') {
+        if (attempt < 15) {
+          setTimeout(() => startListening(port, attempt + 1), 50);
+          return;
+        }
+        const probe = net.createServer();
+        probe.once('error', (probeError) => {
+          fs.writeSync(2, `Failed to allocate a free loopback port: ${String(probeError)}\n`);
+          process.exit(1);
+        });
+        probe.listen(0, BIND_ADDRESS, () => {
+          const freePort = (probe.address() as net.AddressInfo).port;
+          probe.close(() => startListening(freePort));
+        });
+        return;
+      }
+      fs.writeSync(2, `Failed to listen on ${BIND_ADDRESS}:${port}: ${String(error)}\n`);
+      process.exit(1);
+    });
+  };
+  startListening(PORT);
 }
 
 startServer().catch((err) => {

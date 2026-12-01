@@ -32,6 +32,7 @@ const VIEWS: Array<{ id: Exclude<ViewId, 'sync'>; name: string; ic: ProtoIconNam
 ];
 
 export default function App() {
+  const gatewayOrigin = window.location.origin;
   const [view, setView] = useState<ViewId>('home');
   const [sandboxTab, setSandboxTab] = useState<'sim' | 'report'>('sim');
   const [state, setState] = useState<GatewayStateSnapshot | null>(null);
@@ -695,13 +696,13 @@ export default function App() {
               stdio://agent-toolbox
             </div>
             <div className="side-note mono" style={{ wordBreak: 'break-all' }}>
-              http://127.0.0.1:3000/api/mcp
+              {gatewayOrigin}/api/mcp
             </div>
             <button
               type="button"
               className="side-link"
               onClick={() =>
-                handleCopy('stdio://agent-toolbox\nhttp://127.0.0.1:3000/api/mcp', '入口地址')
+                handleCopy(`stdio://agent-toolbox\n${gatewayOrigin}/api/mcp`, '入口地址')
               }
             >
               <ProtoIcon name="copy" />

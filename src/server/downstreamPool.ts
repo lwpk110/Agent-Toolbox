@@ -3,6 +3,7 @@ import type { DownstreamProgress, ProgressFactory } from './mcpProgress';
 import { validatedCapabilities } from './capabilityMetadata';
 import { guardedFetch } from './outboundUrlGuard';
 import { spawn, type ChildProcessWithoutNullStreams } from 'child_process';
+import fs from 'node:fs';
 import type {
   McpPrompt,
   McpResource,
@@ -49,6 +50,67 @@ interface PendingRequest {
   progress?: DownstreamProgress;
 }
 
+
+function childrenOf(ppid: number): number[] {
+  try {
+    const raw = fs.readFileSync(`/proc/${ppid}/task/${ppid}/children`, 'utf8').trim();
+    if (raw) return raw.split(/\s+/).map(Number).filter(Boolean);
+  } catch { /* fall through to a status scan */ }
+  const kids: number[] = [];
+  try {
+    for (const entry of fs.readdirSync('/proc')) {
+      if (!/^\d+$/.test(entry)) continue;
+      try {
+        const status = fs.readFileSync(`/proc/${entry}/status`, 'utf8');
+        const match = status.match(/^PPid:\s+(\d+)/m);
+        if (match && Number(match[1]) === ppid) kids.push(Number(entry));
+      } catch { /* process exited mid-scan */ }
+    }
+  } catch { /* /proc is unavailable */ }
+  return kids;
+}
+
+function collectDescendantPids(root: number): number[] {
+  const found = new Set<number>();
+  const visit = (pid: number) => {
+    if (!pid || found.has(pid)) return;
+    found.add(pid);
+    for (const child of childrenOf(pid)) visit(child);
+  };
+  visit(root);
+  return [...found];
+}
+
+function signalPids(pids: number[], signal: NodeJS.Signals | number) {
+  for (const pid of pids) {
+    try { process.kill(pid, signal); } catch { /* already exited */ }
+  }
+}
+
+function isPidAlive(pid: number): boolean {
+  try { process.kill(pid, 0); return true; } catch { return false; }
+}
+
+function collectPidsByTreeToken(token: string): number[] {
+  if (!token) return [];
+  const needle = `TOOLBOX_STDIO_TREE=${token}`;
+  const found: number[] = [];
+  try {
+    for (const entry of fs.readdirSync('/proc')) {
+      if (!/^\d+$/.test(entry)) continue;
+      const pid = Number(entry);
+      if (pid === process.pid) continue;
+      try {
+        const env = fs.readFileSync(`/proc/${entry}/environ`, 'latin1');
+        if (env.split('\0').includes(needle)) found.push(pid);
+      } catch { /* no permission or process exited */ }
+    }
+  } catch { /* /proc is unavailable */ }
+  return found;
+}
+
+
+
 class StdioMcpConnection {
   private child: ChildProcessWithoutNullStreams | null = null;
   private buffer = '';
@@ -59,6 +121,11 @@ class StdioMcpConnection {
   private stderrTail: string[] = [];
   private completionSupport = false;
   private instructions?: string;
+  private childPid: number | null = null;
+  private closing: Promise<void> | null = null;
+  private knownPids = new Set<number>();
+  private treeRecorder: NodeJS.Timeout | null = null;
+  private treeToken = '';
 
   constructor(
     private readonly serverId: string,
@@ -67,18 +134,45 @@ class StdioMcpConnection {
     private readonly env: Record<string, string>
   ) {}
 
+  private recordDescendants(): void {
+    const pid = this.childPid;
+    if (pid) {
+      this.knownPids.add(pid);
+      for (const child of collectDescendantPids(pid)) this.knownPids.add(child);
+    }
+    if (this.treeToken) {
+      for (const child of collectPidsByTreeToken(this.treeToken)) this.knownPids.add(child);
+    }
+  }
+
+  private stopTreeRecorder(): void {
+    if (this.treeRecorder) {
+      clearInterval(this.treeRecorder);
+      this.treeRecorder = null;
+    }
+  }
+
   private ensureProcess(): void {
     if (this.child && !this.child.killed && this.child.exitCode === null) {
       return;
     }
 
-    const mergedEnv = { ...(process.env.PATH ? { PATH: process.env.PATH } : {}), ...this.env };
+    const mergedEnv: Record<string, string> = { ...(process.env.PATH ? { PATH: process.env.PATH } : {}), ...this.env };
+    this.treeToken = `tb-${this.serverId}-${process.pid}-${Date.now()}`;
+    mergedEnv.TOOLBOX_STDIO_TREE = this.treeToken;
     this.child = spawn(this.command, this.args, {
       stdio: ['pipe', 'pipe', 'pipe'],
       env: mergedEnv,
       shell: false,
       windowsHide: true,
+      detached: process.platform !== 'win32',
     });
+    this.childPid = this.child.pid ?? null;
+    this.closing = null;
+    this.knownPids = new Set();
+    this.recordDescendants();
+    this.stopTreeRecorder();
+    this.treeRecorder = setInterval(() => this.recordDescendants(), 50);
 
     this.buffer = '';
     this.child.stdout.setEncoding('utf8');
@@ -119,6 +213,16 @@ class StdioMcpConnection {
       this.initialized = false;
       this.initPromise = null;
       this.child = null;
+      this.recordDescendants();
+      this.stopTreeRecorder();
+      // A detached or bun-spawned grandchild may have left the child's process group.
+      if (!this.closing && process.platform !== 'win32') {
+        const pid = this.childPid;
+        if (pid) {
+          try { process.kill(-pid, 'SIGKILL'); } catch { /* group already gone */ }
+        }
+        signalPids([...this.knownPids], 'SIGKILL');
+      }
     });
   }
 
@@ -241,13 +345,50 @@ class StdioMcpConnection {
   public supportsCompletions() { return this.completionSupport; }
 
   public close(): void {
+    void this.closeTree();
+  }
+
+  public closeTree(): Promise<void> {
+    if (this.closing) return this.closing;
     this.rejectAllPending(new Error(`Downstream "${this.serverId}" connection closed.`));
     this.initialized = false;
     this.initPromise = null;
-    if (this.child && this.child.exitCode === null) {
-      this.child.kill();
-    }
+    const child = this.child;
+    const pid = child?.pid ?? this.childPid;
+    this.recordDescendants();
+    this.stopTreeRecorder();
     this.child = null;
+    this.closing = new Promise((resolve) => {
+      let settled = false;
+      const finish = () => { if (!settled) { settled = true; resolve(); } };
+      if (!pid) { finish(); return; }
+      const tree = [...new Set([...this.knownPids, ...collectDescendantPids(pid)])];
+      if (process.platform !== 'win32') {
+        try { process.kill(-pid, 'SIGTERM'); } catch { /* group may not exist */ }
+        signalPids(tree, 'SIGTERM');
+        try { child?.kill('SIGTERM'); } catch { /* already exiting */ }
+        const timer = setTimeout(() => {
+          try { process.kill(-pid, 'SIGKILL'); } catch { /* the process tree already exited */ }
+          signalPids(tree, 'SIGKILL');
+          try { child?.kill('SIGKILL'); } catch { /* already exiting */ }
+          const deadline = Date.now() + 500;
+          const wait = () => {
+            const leftover = new Set([...tree, ...this.knownPids, ...collectDescendantPids(pid)]);
+            if ([...leftover].every(p => !isPidAlive(p)) || Date.now() >= deadline) finish();
+            else setTimeout(wait, 25);
+          };
+          wait();
+        }, 300);
+        // Do not finish early when the leader exits: bun-spawned grandchildren may
+        // have been reparented or moved into another process group.
+      } else {
+        if (child && child.exitCode === null) {
+          child.once('exit', finish);
+          try { child.kill(); } catch { finish(); }
+        } else finish();
+      }
+    });
+    return this.closing;
   }
 }
 
@@ -630,12 +771,11 @@ export class DownstreamPool {
     this.httpSessions.delete(serverId);
   }
 
-  public disconnectAll(): void {
-    for (const entry of this.stdioConnections.values()) {
-      entry.conn.close();
-    }
+  public disconnectAll(): Promise<void> {
+    const pending = [...this.stdioConnections.values()].map(entry => entry.conn.closeTree());
     this.stdioConnections.clear();
     this.httpSessions.clear();
+    return Promise.all(pending).then(() => undefined);
   }
 }
 

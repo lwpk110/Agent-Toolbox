@@ -57,6 +57,15 @@ import type {
   VectorHealthStats,
 } from '../types/toolbox';
 
+function currentGatewayPort(): number {
+  const port = Number(process.env.PORT || 3000);
+  return Number.isFinite(port) && port > 0 ? port : 3000;
+}
+
+function currentGatewayOrigin(): string {
+  return `http://127.0.0.1:${currentGatewayPort()}`;
+}
+
 function codexConfigSnippet() {
   return `# 写入 Codex config.toml\n[mcp_servers.agent-toolbox]\ncommand = "bun"\nargs = [${JSON.stringify(path.resolve('src/cli/serve-stdio.ts'))}]\nenv = { TOOLBOX_HOST = "Codex CLI" }\n\n# HTTP\n${buildCodexTomlBlock('http')}`;
 }
@@ -1721,8 +1730,17 @@ export class GatewayStore {
       mountedSkills: skills.filter((s) => s.mounted).length,
       totalSkills: skills.length,
       quarantinedCount: quarantines.length,
-      missingVaultKeys: vaultEntries.filter((v) => !v.configured).length,
+      missingVaultKeys: vaultEntries.filter((v) => !v.configured && !this.isNonBlockingDefaultSyncVault(v)).length,
     };
+  }
+
+
+  private isNonBlockingDefaultSyncVault(entry: { key: string; configured?: boolean; referencedBy?: string[] }): boolean {
+    if (entry.configured) return false;
+    const syncKey = (this.sync.secretRef || 'vault://GITHUB_SYNC_PAT').replace(/^vault:\/\//, '');
+    if (entry.key !== syncKey) return false;
+    const refs = entry.referencedBy || [];
+    return refs.every((ref) => ref === 'GitHub 同步');
   }
 
   public getPreflight(): SyncPreflightResult {
@@ -1746,7 +1764,7 @@ export class GatewayStore {
         }
       }
     }
-    const missing = vault.filter((entry) => !entry.configured);
+    const missing = vault.filter((entry) => !entry.configured && !this.isNonBlockingDefaultSyncVault(entry));
     const quarantined = servers.filter((server) => server.state === 'quarantined');
 
     const manifestObj = {
@@ -1938,7 +1956,25 @@ export class GatewayStore {
     };
   }
 
+
+  private refreshHostConfigSnippets() {
+    const port = currentGatewayPort();
+    const origin = currentGatewayOrigin();
+    const codex = this.hosts.find(h => h.id === 'codex');
+    if (codex) codex.configSnippet = codexConfigSnippet();
+    const antigravity = this.hosts.find(h => h.id === 'antigravity');
+    if (antigravity) antigravity.configSnippet = antigravityConfigSnippet(process.cwd(), port);
+    const claude = this.hosts.find(h => h.id === 'claude');
+    if (claude) claude.configSnippet = claudeConfigSnippet(process.cwd(), port);
+    const opencode = this.hosts.find(h => h.id === 'opencode');
+    if (opencode) opencode.configSnippet = opencodeConfigSnippet(process.cwd(), port);
+    for (const host of this.hosts) {
+      if (host.custom) host.configSnippet = host.configSnippet.replace(/http:\/\/127\.0\.0\.1:\d+/g, origin);
+    }
+  }
+
   public getSnapshot(): GatewayStateSnapshot {
+    this.refreshHostConfigSnippets();
     const hosts = this.hosts.filter(host => this.isOriginVisible(host.origin));
     const servers = this.servers.filter(server => this.isOriginVisible(server.origin) && (server.origin !== 'fixture' || this.visibility.showFixtures)).map(server => ({
       ...server,
@@ -2010,7 +2046,7 @@ export class GatewayStore {
     const transport = input.transport === 'sse' ? 'sse' : 'stdio';
     const configSnippet =
       transport === 'sse'
-        ? `// ${cleanName} MCP 远程配置\n{\n  "mcpServers": {\n    "agent-toolbox": {\n      "url": "http://127.0.0.1:3000/api/mcp/sse",\n      "headers": { "X-Toolbox-Host": "${cleanName}" }\n    }\n  }\n}`
+        ? `// ${cleanName} MCP 远程配置\n{\n  "mcpServers": {\n    "agent-toolbox": {\n      "url": "${currentGatewayOrigin()}/api/mcp/sse",\n      "headers": { "X-Toolbox-Host": "${cleanName}" }\n    }\n  }\n}`
         : `// ${cleanName} MCP 本地配置\n{\n  "mcpServers": {\n    "agent-toolbox": {\n      "command": "npx",\n      "args": ["agent-toolbox", "serve", "--stdio", "--host", "${id}"]\n    }\n  }\n}`;
     const host: HostProfile = {
       origin: 'real',
@@ -3592,7 +3628,7 @@ export class GatewayStore {
     });
   }
 
-  public async closeMcpConnections() { this.downstream.close(); }
+  public async closeMcpConnections() { await this.downstream.close(); }
 
   public getMcpTool(name: string, hostName: string) {
     const meta = metaTools.find(t => t.name === name);
