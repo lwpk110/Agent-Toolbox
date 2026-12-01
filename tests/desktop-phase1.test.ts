@@ -215,4 +215,6 @@ test('Linux artifact build/start command and cross-platform build instructions a
   expect(readme).toContain('v0.1.0-dev.1');
   expect(readme).toContain('prerelease=true');
   expect(readme).toContain('Windows'); expect(readme).toContain('macOS');
+  const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8')) as { scripts: Record<string, string> };
+  expect(pkg.scripts['desktop:sidecar']).toContain(`--define process.env.NODE_ENV='"production"'`);
 });

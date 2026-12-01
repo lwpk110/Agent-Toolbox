@@ -50,20 +50,32 @@ fn healthy(port: u16) -> bool {
         .unwrap_or(false)
 }
 
+fn data_file() -> PathBuf {
+    std::env::var_os("TOOLBOX_DATA_FILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home().join("data/gateway-state.json"))
+}
+
 fn token_path() -> PathBuf {
-    if let Some(data) = std::env::var_os("TOOLBOX_DATA_FILE") {
-        return PathBuf::from(data)
-            .parent()
-            .unwrap_or(&home())
-            .join("mcp-token");
+    data_file()
+        .parent()
+        .map(PathBuf::from)
+        .unwrap_or_else(home)
+        .join("mcp-token")
+}
+
+fn mcp_token() -> Result<String, String> {
+    if let Ok(supplied) = std::env::var("TOOLBOX_MCP_TOKEN") {
+        let trimmed = supplied.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
     }
-    std::env::current_dir()
-        .unwrap_or_default()
-        .join("data/mcp-token")
+    fs::read_to_string(token_path()).map(|s| s.trim().to_string()).map_err(|_| "Cannot read local MCP token".to_string())
 }
 
 fn mint_login(base: &str) -> Result<String, String> {
-    let token = fs::read_to_string(token_path()).map_err(|_| "Cannot read local MCP token".to_string())?;
+    let token = mcp_token()?;
     let response: Value = ureq::post(&format!("{base}/api/v1/console/session"))
         .set("Authorization", &format!("Bearer {}", token.trim()))
         .set("Content-Type", "application/json")
@@ -89,11 +101,18 @@ fn launch(app: &tauri::AppHandle) -> Result<(String, Option<Child>), String> {
         .unwrap_or(3000);
     let resource = app.path().resource_dir().map_err(|e| e.to_string())?;
     let executable = resource.join("agent-toolbox-gateway");
+    let toolbox_home = home();
+    let data_file = data_file();
+    if let Some(parent) = data_file.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
     let child = Command::new(&executable)
         .current_dir(&resource)
         .env("NODE_ENV", "production")
         .env("TOOLBOX_DESKTOP", "1")
         .env("PORT", port.to_string())
+        .env("TOOLBOX_HOME", &toolbox_home)
+        .env("TOOLBOX_DATA_FILE", &data_file)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
