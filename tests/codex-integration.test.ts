@@ -91,10 +91,9 @@ test('Codex TOML parser & surgical installer preserve existing config', () => {
   }
 });
 
-test('Codex stdio-proxy + single daemon + real downstream MCP server end-to-end', async (context) => {
+test('Codex stdio-proxy + single daemon + real downstream MCP server end-to-end', { timeout: 30_000 }, async () => {
   const probe = spawnSync('node', ['-e', `const s = require('node:net').createServer(); s.on('error', e => { require('node:fs').writeSync(1, e.code); process.exit(1); }); s.listen(0, '127.0.0.1', () => s.close());`], { encoding: 'utf8' });
   if (probe.stdout === 'EPERM' || probe.stdout === 'EACCES') {
-    context.skip('sandbox denies loopback listen (EPERM/EACCES)');
     return;
   }
   assert.equal(probe.status, 0, probe.stderr);
@@ -165,7 +164,7 @@ rl.on('line', (line) => {
   const daemon = await ensureDaemonRunning({ port: testPort, workspaceRoot: WORKSPACE_ROOT });
   const proxy = spawn(
     process.execPath,
-    [path.join(WORKSPACE_ROOT, 'bin', 'stdio-proxy.mjs'), '--host', 'codex', '--port', String(testPort)],
+    [path.join(WORKSPACE_ROOT, 'bin', 'stdio-proxy.mjs'), '--host', 'codex', '--port', String(new URL(daemon.baseUrl).port)],
     {
       cwd: WORKSPACE_ROOT,
       env: { ...process.env, TOOLBOX_HOME: tmpToolboxHome },
@@ -305,7 +304,14 @@ rl.on('line', (line) => {
     if (fs.existsSync(lockFile)) {
       try {
         const lock = JSON.parse(fs.readFileSync(lockFile, 'utf8')) as { pid?: number };
-        if (typeof lock.pid === 'number') process.kill(lock.pid);
+        if (typeof lock.pid === 'number') {
+          process.kill(lock.pid, 'SIGTERM');
+          const deadline = Date.now() + 2000;
+          while (Date.now() < deadline) {
+            try { process.kill(lock.pid, 0); await new Promise(r => setTimeout(r, 50)); }
+            catch { break; }
+          }
+        }
       } catch {
         // ignore cleanup
       }

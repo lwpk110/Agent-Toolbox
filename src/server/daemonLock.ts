@@ -57,12 +57,27 @@ export function readDaemonLock(): DaemonLockInfo | null {
   }
 }
 
+let autoRemoveInstalled = false;
+
 export function writeDaemonLock(info: DaemonLockInfo): void {
   const dir = getToolboxHomeDir();
   if (!fs.existsSync(dir)) {
     fs.mkdirSync(dir, { recursive: true });
   }
-  fs.writeFileSync(getDaemonLockPath(), JSON.stringify(info, null, 2), 'utf8');
+  const lockPath = getDaemonLockPath();
+  fs.writeFileSync(lockPath, JSON.stringify(info, null, 2), 'utf8');
+  if (!autoRemoveInstalled) {
+    autoRemoveInstalled = true;
+    const drop = () => {
+      try {
+        if (!fs.existsSync(lockPath)) return;
+        const parsed = JSON.parse(fs.readFileSync(lockPath, 'utf8')) as Partial<DaemonLockInfo>;
+        if (parsed.pid === info.pid || parsed.pid === process.pid) fs.unlinkSync(lockPath);
+      } catch { /* ignore lock cleanup failure */ }
+    };
+    process.once('exit', drop);
+    process.once('beforeExit', drop);
+  }
 }
 
 export function removeDaemonLockIfOwner(pid = process.pid): void {
@@ -144,8 +159,10 @@ export async function ensureDaemonRunning(options?: {
 
   const deadline = Date.now() + 15000;
   while (Date.now() < deadline) {
-    if (await probeDaemonHealth(preferredPort, 1000)) {
-      return { baseUrl: `http://127.0.0.1:${preferredPort}`, spawned: true };
+    const latest = readDaemonLock();
+    const port = latest?.port ?? preferredPort;
+    if (await probeDaemonHealth(port, 1000)) {
+      return { baseUrl: `http://127.0.0.1:${port}`, spawned: true };
     }
     await new Promise((r) => setTimeout(r, 180));
   }

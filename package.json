@@ -11,6 +11,8 @@
     "dev:noauth": "tsx server.ts --allow-unauthenticated",
     "cli": "tsx src/cli.ts",
     "build": "vite build && tsc --noEmit",
+    "desktop:sidecar": "bun build --compile --define process.env.NODE_ENV=\"production\" --external vite server.ts --outfile src-tauri/binaries/agent-toolbox-gateway-x86_64-unknown-linux-gnu",
+    "desktop:build:linux": "bun run build && bun run desktop:sidecar && bash scripts/bundle-linux-appimage.sh",
     "start": "tsx server.ts --production",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
