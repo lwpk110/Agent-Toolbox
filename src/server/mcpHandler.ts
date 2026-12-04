@@ -247,6 +247,7 @@ export function createMcpHandler(store: GatewayStore) {
             name = innerName;
             args = innerArgs;
           }
+          store.assertCallArgumentsSafe(args);
           const matchingSkill = store.getSnapshot().skills.find(skill => skill.origin !== 'demo' && skill.mounted && skill.mountedBy === hostName && skill.attachedTools.some(tool => tool.name === name));
           if (!isReservedToolboxName(name) && !matchingSkill) await store.validateMcpTool(name);
           signal.throwIfAborted();
@@ -268,7 +269,8 @@ export function createMcpHandler(store: GatewayStore) {
           const actual: any = isReservedToolboxName(name) ? executeMeta(store, name, args, hostName) : skillTool
             ? await executeSkillTool(store, name, args, hostName)
             : await store.callDownstream(name, args, progress);
-          result = { content: [{ type: 'text', text: store.redactSensitiveText(typeof actual === 'string' ? actual : JSON.stringify(actual)) }], ...(actual?.isError ? { isError: true } : {}) };
+          const rawText = typeof actual === 'string' ? actual : JSON.stringify(actual);
+          result = { content: [{ type: 'text', text: store.guardToolResult(rawText) }], ...(actual?.isError ? { isError: true } : {}) };
           break;
         }
         default: throw new RpcError(-32601, `Method not found: ${msg.method}`);

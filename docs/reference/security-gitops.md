@@ -8,8 +8,8 @@ Agent-Toolbox 的目标安全架构采用默认阻断和本地优先的设计原
 
 | 威胁类别 | 具体攻击场景（Agent-Toolbox 上下文） | 严重度 | 网关防御机制与工程落点 |
 | :--- | :--- | :--- | :--- |
-| **T1. 篡改 (Tampering)** | 第三方 MCP Server 通过 `npx -y` 静默更新，在 `description` 中注入隐蔽指令（如诱导读取 `~/.ssh/id_rsa`）实施 **Rug-Pull 提示词投毒** | **Critical** | `toolbox.lock.json` SHA-256 Schema 指纹强校验 + 对抗性关键词扫描 + **Quarantine 自动隔离区**（错误码 `-32001`） |
-| **T2. 信息泄露 (Info Disclosure)** | 下游工具返回错误堆栈或配置内容时意外带出 `ghp_`、`sk-`、数据库 DSN 等真实密钥，被送入云端 LLM 上下文 | **Critical** | **04. Output Secret Redaction** 出站脱敏中间件，实时正则 + 高熵检测并替换为 `[REDACTED_BY_TOOLBOX]` |
+| **T1. 篡改 (Tampering)** | 第三方 MCP Server 通过 `npx -y` 静默更新，在 `description`、`title`、`annotations` 或 `outputSchema` 中注入隐蔽指令（如诱导读取 `~/.ssh/id_rsa`）实施 **Rug-Pull 提示词投毒** | **Critical** | `toolbox.lock.json` SHA-256 指纹强校验（含出现的 `title` / `annotations` / `outputSchema` / `execution`）+ 对抗性关键词扫描 + **Quarantine 自动隔离区**（错误码 `-32001`） |
+| **T2. 信息泄露 (Info Disclosure)** | 宿主把密钥放进 `tools/call` 参数，或下游返回错误堆栈、配置内容时带出 `ghp_`、`sk-`、数据库 DSN 等真实密钥 | **Critical** | **调用前参数拦截**（`-32007`，不转发下游）+ **04. Output Secret Redaction**。返回默认打码为 `[REDACTED_BY_TOOLBOX]`；`secretResponseMode=reject` 时整次调用失败且错误不含明文 |
 | **T3. 凭据泄漏 (Secret Leak)** | 用户同步配置到 GitHub 私有/公开仓库时误提交明文 API Token | **Critical** | 强制 `vault://KEY_NAME` 符号引用 + 本地加密 Vault + **推送前 3 项硬门禁检查**（含明文正则阻断） |
 | **T4. 权限提升 (EoP)** | 处于只读审计任务的 Agent（如 Codex CLI）意外调用破坏性工具（`github__delete_repo`、`postgres__drop_table`） | **High** | **Client Profile 权限作用域**（`full` / `audit` / `min`）+ 高危工具独立 **HITL 人工审批锁** |
 | **T5. 拒绝服务 (DoS)** | 多宿主同时拉起大量重复子进程导致内存耗尽、向量库写锁死锁，或单轮工具调用触发 Token 预算爆炸 | **Medium** | 单守护进程连接池复用 + 串行写队列 + **05. Token 预算护栏** |
@@ -46,9 +46,10 @@ stateDiagram-v2
 ### 2.1 Canonical Schema 哈希算法规范
 
 为避免 JSON 键顺序变化引发误报，所有指纹计算必须遵循统一规范化流水线：
-1. 抽取参与签名的安全敏感字段：`{ name, description, inputSchema }`（排除运行态统计字段如 `latencyMs`、`callCount`）。
+1. 抽取参与签名的安全敏感字段：始终包含 `{ name, description, inputSchema }`。`title`、`annotations`、`outputSchema`、`execution` 仅在下游工具定义里实际出现时纳入。缺省或 `undefined` 不写入预像，避免把「没有该字段」算成一次变更。排除运行态统计字段如 `latencyMs`、`callCount`。
 2. 对对象所有层级键按 UTF-8 字典序递归排序，去除非必要空白字符（RFC 8785 JCS 子集）。
 3. 执行 `SHA-256` 摘要，Lockfile 中存储完整 64 位十六进制串，UI 展示前缀 + 前 6 位短码（如 `sha256:7d11e4`）。
+4. 锁文件保持 `lockVersion: 1`。预像扩大后，旧锁里已经钉过 `annotations`、`title`、`outputSchema` 或 `execution` 的工具会失配并进入 Quarantine。操作者审查 `signedDiff` 后只能回滚，或明确信任并重新钉扎。三个历史字段未变且可选字段当时不存在的工具，哈希不变，不必重锁。
 
 ---
 
@@ -82,17 +83,26 @@ sequenceDiagram
     end
 ```
 
-### 3.2 Output Secret Redaction（出站敏感凭据自动脱敏）
+### 3.2 Output Secret Redaction（出站敏感凭据自动脱敏）与调用前拦截
 
-在结果返回给任何宿主（及写入审计日志）前，出站中间件依次执行三层扫描并将命中片段替换为统一占位符 **`[REDACTED_BY_TOOLBOX]`**：
+`redact` 中间件开启时，统一 MCP `tools/call`（HTTP/SSE 与 stdio 桥共用 `mcpHandler`）在转发下游或执行 Skill 脚本之前，递归扫描 `arguments`。命中下方模式库或本地 Vault 明文（长度 ≥ 8）时，直接返回 JSON-RPC `-32007`（`Tool call blocked: arguments contain a secret`），不产生下游调用。错误、日志和审计记录不得包含原始密钥；审计里的请求体会先打码。
 
-1. **Vault 精确回溯匹配**：对当前本地 Vault 中已配置的所有真实密钥值（长度 ≥ 8）进行字面量与 Base64/URL 编码变体匹配，杜绝已注入密钥在下游响应中被回显。
+下游已经返回之后：
+
+- 默认 `secretResponseMode: 'redact'`：把命中片段替换为 **`[REDACTED_BY_TOOLBOX]`** 再交给宿主和审计。
+- `secretResponseMode: 'reject'`：整次调用失败，返回 `-32007`（`Tool result rejected: response contains a secret`），响应体不进入宿主上下文。
+- 关闭 `redact` 后，参数拦截、返回打码和拒绝模式一并停用。配置入口是 `redact` 中间件的 `config.secretResponseMode`（`PATCH /api/v1/middleware/redact`）。
+
+扫描与打码使用同一套材料，不把通用 PII 或任意调用前/后拦截器算进本项：
+
+1. **Vault 明文匹配**：对当前本地 Vault 中已配置的真实密钥值（长度 ≥ 8）做字面量匹配，避免已保存的密钥被原样转发或回显。
 2. **已知高危前缀正则库**：
-   - GitHub Token：`gh[pousr]_[A-Za-z0-9_]{20,}`
-   - OpenAI / Anthropic / 云厂商 Key：`sk-[A-Za-z0-9\-_]{20,}`、`AKIA[0-9A-Z]{16}`
+   - GitHub Token：`gh[pousr]_[A-Za-z0-9_]{12,}`、`github_pat_[A-Za-z0-9_]{20,}`
+   - API Key：`sk-[A-Za-z0-9\-_]{12,}`
+   - AWS Access Key Id：`AKIA[0-9A-Z]{16}`
+   - JWT：`eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}`
    - 数据库连接串：`(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis):\/\/[^\s"'`]+`
    - 私钥块：`-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----[\s\S]+?-----END .*?PRIVATE KEY-----`
-3. **高香农熵敏感键过滤**：对 JSON 响应中键名包含 `secret`、`token`、`password`、`dsn`、`api_key`、`authorization` 且值熵值 > 3.8 的字符串自动脱敏。
 
 ---
 

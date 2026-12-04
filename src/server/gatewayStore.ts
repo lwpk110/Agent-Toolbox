@@ -1,7 +1,7 @@
 import { onMcpCancellation } from './mcpCancellation';
 import type { ProgressFactory } from './mcpProgress';
 import { TOOLBOX_MCP_INSTRUCTIONS } from './mcpInstructions';
-import { validatedCapabilities } from './capabilityMetadata';
+import { signedToolMetadata, validatedCapabilities } from './capabilityMetadata';
 import { uriTemplateMatches } from './uriTemplateMatcher';
 import { checkOutboundUrl, guardedFetch } from './outboundUrlGuard';
 import { buildCodexTomlBlock } from './adapters/codex';
@@ -10,7 +10,7 @@ import path from 'node:path';
 import { RpcError } from './rpcError';
 import { DownstreamMcp } from './downstreamMcp';
 import { assertStdioServerAllowed, stdioCommandError } from './stdioCommandPolicy';
-import { ToolboxLockFile, serverFingerprint, toolFingerprint, unifiedDiff } from './integrity';
+import { ToolboxLockFile, serverFingerprint, signedToolText, toolFingerprint, unifiedDiff } from './integrity';
 import { metaTools } from './metaTools';
 import { EventEmitter } from 'events';
 import { downstreamPool } from './downstreamPool';
@@ -39,6 +39,7 @@ import type {
   McpServer,
   MiddlewareId,
   MiddlewareRule,
+  SecretResponseMode,
   QuarantineRecord,
   SharedMemory,
   SkillAttachedTool,
@@ -523,8 +524,10 @@ function nowTimeStr(): string {
 
 const REDACTION_PATTERNS: RegExp[] = [
   /gh[pousr]_[A-Za-z0-9_]{12,}/g,
+  /github_pat_[A-Za-z0-9_]{20,}/g,
   /sk-[A-Za-z0-9\-_]{12,}/g,
   /AKIA[0-9A-Z]{16}/g,
+  /eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g,
   /(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis):\/\/[^\s"'`]+/gi,
   /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----[\s\S]+?-----END .*?PRIVATE KEY-----/g,
 ];
@@ -665,7 +668,7 @@ export class GatewayStore {
       id: 'redact',
       name: 'Redaction 脱敏',
       enName: 'Redaction',
-      description: '返回内容里的密钥自动打码',
+      description: '调用参数里的密钥会先被拦住，返回内容里的密钥默认打码',
       enabled: true,
       order: 4,
     },
@@ -2084,17 +2087,29 @@ export class GatewayStore {
 
   public updateMiddlewareConfig(
     id: MiddlewareId,
-    config: { maxTokensPerTurn?: number }
+    config: { maxTokensPerTurn?: number; secretResponseMode?: SecretResponseMode }
   ): MiddlewareRule | null {
     const rule = this.middleware.find((m) => m.id === id);
     if (!rule) return null;
+    const next = { ...(rule.config || {}) };
+    let changed = false;
     if (typeof config.maxTokensPerTurn === 'number') {
-      const clamped = Math.max(1000, Math.min(32000, Math.round(config.maxTokensPerTurn)));
-      rule.config = { ...(rule.config || {}), maxTokensPerTurn: clamped };
+      next.maxTokensPerTurn = Math.max(1000, Math.min(32000, Math.round(config.maxTokensPerTurn)));
+      changed = true;
     }
+    if (id === 'redact' && (config.secretResponseMode === 'redact' || config.secretResponseMode === 'reject')) {
+      next.secretResponseMode = config.secretResponseMode;
+      changed = true;
+    }
+    if (!changed) return rule;
+    rule.config = next;
     this.markDirty();
     this.emitEvent('middleware.changed', { id, config: rule.config });
     return rule;
+  }
+
+  public secretResponseMode(): SecretResponseMode {
+    return this.middleware.find((rule) => rule.id === 'redact')?.config?.secretResponseMode === 'reject' ? 'reject' : 'redact';
   }
 
   private ensureVaultRef(rawKey: string, serviceName: string): { ref?: string; error?: string } {
@@ -3205,6 +3220,51 @@ export class GatewayStore {
     return { ok: true, mode: 'deleted' };
   }
 
+  private vaultPlaintexts(): string[] {
+    const secrets: string[] = [];
+    for (const enc of this.encryptedSecrets.values()) {
+      try {
+        const plain = decryptSecret(enc, this.persistence.vaultKey);
+        if (plain.length >= 8) secrets.push(plain);
+      } catch {
+        // Ignore decryption failure on rotated key
+      }
+    }
+    return secrets;
+  }
+
+  private textContainsSecret(raw: string): boolean {
+    for (const pattern of REDACTION_PATTERNS) {
+      pattern.lastIndex = 0;
+      if (pattern.test(raw)) return true;
+    }
+    return this.vaultPlaintexts().some((plain) => raw.includes(plain));
+  }
+
+  private valueContainsSecret(value: unknown): boolean {
+    if (typeof value === 'string') return this.textContainsSecret(value);
+    if (Array.isArray(value)) return value.some((item) => this.valueContainsSecret(item));
+    if (value && typeof value === 'object') {
+      return Object.entries(value as Record<string, unknown>).some(([key, item]) => this.textContainsSecret(key) || this.valueContainsSecret(item));
+    }
+    return false;
+  }
+
+  public assertCallArgumentsSafe(args: unknown): void {
+    if (!this.isMiddlewareEnabled('redact')) return;
+    if (this.valueContainsSecret(args)) {
+      throw new RpcError(-32007, 'Tool call blocked: arguments contain a secret');
+    }
+  }
+
+  public guardToolResult(raw: string): string {
+    if (!this.isMiddlewareEnabled('redact')) return raw;
+    if (this.secretResponseMode() === 'reject' && this.textContainsSecret(raw)) {
+      throw new RpcError(-32007, 'Tool result rejected: response contains a secret');
+    }
+    return this.redactSensitiveText(raw);
+  }
+
   public redactSensitiveText(raw: string): string {
     if (!this.isMiddlewareEnabled('redact')) return raw;
     let output = raw;
@@ -3212,16 +3272,8 @@ export class GatewayStore {
       pattern.lastIndex = 0;
       output = output.replace(pattern, '[REDACTED_BY_TOOLBOX]');
     }
-    // Also redact any real user-stored secret in the encrypted Vault
-    for (const enc of this.encryptedSecrets.values()) {
-      try {
-        const plain = decryptSecret(enc, this.persistence.vaultKey);
-        if (plain.length >= 8 && output.includes(plain)) {
-          output = output.split(plain).join('[REDACTED_BY_TOOLBOX]');
-        }
-      } catch {
-        // Ignore decryption failure on rotated key
-      }
+    for (const plain of this.vaultPlaintexts()) {
+      if (output.includes(plain)) output = output.split(plain).join('[REDACTED_BY_TOOLBOX]');
     }
     return output;
   }
@@ -3537,11 +3589,13 @@ export class GatewayStore {
     server.tools = liveTools.map(tool => {
       const name = `${this.servicePrefix(server.id)}${tool.name}`;
       const existing = server.tools.find(item => item.name === name);
+      const signed = signedToolMetadata(tool);
       return {
         origin: server.origin || 'real',
-        name, remoteName: tool.name, description: tool.description || '', inputSchema: tool.inputSchema,
+        name, remoteName: tool.name, description: signed.description, inputSchema: signed.inputSchema,
+        title: signed.title, outputSchema: signed.outputSchema, execution: signed.execution,
         serverId: server.id, mode: existing?.mode || 'pinned', hitl: existing?.hitl ?? Boolean(tool.annotations?.destructiveHint),
-        readOnly: tool.annotations?.readOnlyHint === true, annotations: tool.annotations,
+        readOnly: tool.annotations?.readOnlyHint === true, annotations: signed.annotations as McpServer['tools'][number]['annotations'],
         estimatedTokens: existing?.estimatedTokens || 100,
         fingerprint: toolFingerprint(tool), lockedFingerprint: locked?.tools[tool.name] || '',
       };
@@ -3557,6 +3611,15 @@ export class GatewayStore {
         if (previousRecord) continue;
         const baselineSchema = baseline?.inputSchema ? JSON.stringify(baseline.inputSchema, null, 2) : '';
         const liveSchema = JSON.stringify(tool.inputSchema ?? {}, null, 2);
+        const baselineSigned = baseline ? signedToolText({
+          name: tool.name,
+          description: baseline.description,
+          inputSchema: baseline.inputSchema,
+          title: baseline.title,
+          annotations: baseline.annotations,
+          outputSchema: baseline.outputSchema,
+          execution: baseline.execution,
+        }) : '';
         const record: QuarantineRecord = {
           origin: server.origin || 'real',
           serverId: server.id,
@@ -3569,6 +3632,7 @@ export class GatewayStore {
           mutatedSchema: liveSchema,
           descriptionDiff: unifiedDiff('description', baseline?.description || '', tool.description || ''),
           schemaDiff: unifiedDiff('inputSchema', baselineSchema, liveSchema),
+          signedDiff: unifiedDiff('signed-fields', baselineSigned, signedToolText(tool)),
           riskReason: corruptLock ? 'toolbox.lock.json is invalid; real downstream is quarantined.' : 'Live tool schema differs from toolbox.lock.json.',
           detectedAt: new Date().toISOString(),
         };
@@ -3581,6 +3645,11 @@ export class GatewayStore {
       server.state = 'ok';
     }
     server.fingerprint = serverFingerprint(liveTools);
+    // The 200ms state debounce is not a durability boundary for quarantine.
+    if (server.state === 'quarantined') {
+      this.scheduleSave();
+      this.persistence.flushSync();
+    }
   }
 
   public async validateMcpTool(name: string) {

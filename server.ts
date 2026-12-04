@@ -1314,8 +1314,11 @@ app.patch('/api/v1/middleware/:id', (req, res) => {
   if (typeof enabled === 'boolean') {
     gatewayStore.toggleMiddleware(id, enabled);
   }
-  if (config && typeof config === 'object' && typeof config.maxTokensPerTurn === 'number') {
-    gatewayStore.updateMiddlewareConfig(id, { maxTokensPerTurn: config.maxTokensPerTurn });
+  if (config && typeof config === 'object') {
+    const next: { maxTokensPerTurn?: number; secretResponseMode?: 'redact' | 'reject' } = {};
+    if (typeof config.maxTokensPerTurn === 'number') next.maxTokensPerTurn = config.maxTokensPerTurn;
+    if (config.secretResponseMode === 'redact' || config.secretResponseMode === 'reject') next.secretResponseMode = config.secretResponseMode;
+    if (next.maxTokensPerTurn !== undefined || next.secretResponseMode !== undefined) gatewayStore.updateMiddlewareConfig(id, next);
   }
   sendOk(res, gatewayStore.getSnapshot());
 });

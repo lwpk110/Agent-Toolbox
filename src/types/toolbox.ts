@@ -3,6 +3,7 @@ export type ExposureMode = 'pinned' | 'lazy';
 export type ServerState = 'ok' | 'quarantined' | 'degraded' | 'offline';
 export type TransportProtocol = 'stdio' | 'sse' | 'http';
 export type MiddlewareId = 'vault' | 'quarantine' | 'hitl' | 'redact' | 'budget';
+export type SecretResponseMode = 'redact' | 'reject';
 export type DataOrigin = 'real' | 'demo' | 'fixture';
 export interface VisibilitySettings {
   showDemo: boolean;
@@ -32,13 +33,16 @@ export interface MiddlewareRule {
   config?: {
     maxTokensPerTurn?: number;
     customPatterns?: string[];
+    secretResponseMode?: SecretResponseMode;
   };
 }
 
 export interface McpToolAnnotations {
+  title?: string;
   readOnlyHint?: boolean;
   destructiveHint?: boolean;
   idempotentHint?: boolean;
+  openWorldHint?: boolean;
 }
 
 export interface McpTool {
@@ -53,7 +57,10 @@ export interface McpTool {
   lockedFingerprint: string;
   readOnly?: boolean;
   remoteName?: string;
+  title?: string;
   inputSchema?: Record<string, unknown>;
+  outputSchema?: Record<string, unknown>;
+  execution?: Record<string, unknown>;
   annotations?: McpToolAnnotations;
 }
 
@@ -95,6 +102,7 @@ export interface QuarantineRecord {
   mutatedSchema?: string;
   descriptionDiff?: string;
   schemaDiff?: string;
+  signedDiff?: string;
   riskReason: string;
   detectedAt: string;
 }
