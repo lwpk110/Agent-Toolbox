@@ -39,13 +39,21 @@ CODEX_HOME=<联调目录>/codex codex exec \
 也可直接检查 HTTP：
 
 ```bash
-curl -s http://127.0.0.1:3000/api/mcp/messages \
-  -H 'content-type: application/json' -H 'x-toolbox-host: Codex CLI' \
+# 将 TOOLBOX_MCP_TOKEN 设为网关凭证。
+toolbox_session=$(curl -fsS -D - -o /dev/null http://127.0.0.1:3000/api/mcp \
+  -H "Authorization: Bearer $TOOLBOX_MCP_TOKEN" -H 'content-type: application/json' \
+  -d '{"jsonrpc":"2.0","id":"init","method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"Codex CLI"}}}' \
+  | awk 'tolower($1) == "mcp-session-id:" {gsub(/\r/, "", $2); print $2}')
+curl -fsS http://127.0.0.1:3000/api/mcp \
+  -H "Authorization: Bearer $TOOLBOX_MCP_TOKEN" -H 'content-type: application/json' \
+  -H "Mcp-Session-Id: $toolbox_session" \
   -d '{"jsonrpc":"2.0","id":"list","method":"tools/list"}'
-curl -s http://127.0.0.1:3000/api/mcp/messages \
-  -H 'content-type: application/json' -H 'x-toolbox-host: Codex CLI' \
+curl -fsS http://127.0.0.1:3000/api/mcp \
+  -H "Authorization: Bearer $TOOLBOX_MCP_TOKEN" -H 'content-type: application/json' \
+  -H "Mcp-Session-Id: $toolbox_session" \
   -d '{"jsonrpc":"2.0","id":"echo","method":"tools/call","params":{"name":"fixture__echo","arguments":{"text":"hello-from-codex"}}}'
-curl -s http://127.0.0.1:3000/api/v1/state
+curl -fsS -X DELETE http://127.0.0.1:3000/api/mcp \
+  -H "Authorization: Bearer $TOOLBOX_MCP_TOKEN" -H "Mcp-Session-Id: $toolbox_session"
 ```
 
 ## 本次验证记录

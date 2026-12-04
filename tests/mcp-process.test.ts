@@ -12,7 +12,7 @@ async function run(scenario: string) {
   const resultFile = path.join(dir, 'result.json');
   const lockFile = path.join(dir, 'toolbox.lock.json');
   await new Promise<void>((resolve, reject) => {
-    const child = spawn('node', ['--import', 'tsx/esm', `tests/fixtures/${scenario}.ts`, resultFile], { env: { ...process.env, TOOLBOX_LOCK_FILE: lockFile, TOOLBOX_DOWNSTREAM_TIMEOUT_MS: '3000' }, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn('node', ['--import', 'tsx/esm', `tests/fixtures/${scenario}.ts`, resultFile], { env: { ...process.env, BUN_TEST_EXECUTABLE: process.execPath, TOOLBOX_LOCK_FILE: lockFile, TOOLBOX_DOWNSTREAM_TIMEOUT_MS: '3000' }, stdio: ['ignore', 'pipe', 'pipe'] });
     let logs = '';
     child.stdout.on('data', b => { logs += String(b); });
     child.stderr.on('data', b => { logs += String(b); });

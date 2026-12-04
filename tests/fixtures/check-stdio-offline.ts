@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import fs from 'node:fs';
 
-const child = spawn('bun', ['src/cli/serve-stdio.ts'], { env: { ...process.env, TOOLBOX_GATEWAY_URL: 'http://127.0.0.1:1', TOOLBOX_HOST: '' }, stdio: ['pipe', 'pipe', 'pipe'] });
+const child = spawn(process.env.BUN_TEST_EXECUTABLE || 'bun', ['src/cli/serve-stdio.ts'], { env: { ...process.env, TOOLBOX_GATEWAY_URL: 'http://127.0.0.1:1', TOOLBOX_HOST: '' }, stdio: ['pipe', 'pipe', 'pipe'] });
 let stderr = '';
 child.stderr.on('data', b => { stderr += String(b); });
 const lines = createInterface({ input: child.stdout });

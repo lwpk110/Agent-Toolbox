@@ -1,3 +1,6 @@
+import { testMcpClient } from './helpers/mcpClient';
+import { waitForGatewayState } from './helpers/waitForGatewayState';
+import { pathToFileURL } from 'node:url';
 import crypto from 'node:crypto';
 import { afterEach, expect, test } from 'bun:test';
 import { spawn, type ChildProcess } from 'node:child_process';
@@ -56,8 +59,10 @@ async function gateway(extraEnv: Record<string, string> = {}) {
   const dataFile = path.join(dir, 'state.json');
   const lockFile = path.join(dir, 'toolbox.lock.json');
   let logs = '';
+  const sessions = new Map<string, Promise<string>>();
   async function start() {
-    const child = spawn('node', ['--import', 'tsx/esm', 'server.ts', '--production'], { env: { ...process.env, PORT: String(number), TOOLBOX_MCP_TOKEN: token, TOOLBOX_DATA_FILE: dataFile, TOOLBOX_LOCK_FILE: lockFile, TOOLBOX_DEMO_DATA: 'off', ...extraEnv }, stdio: ['ignore', 'pipe', 'pipe'] });
+    sessions.clear();
+    const child = spawn('node', ['--import', 'tsx/esm', 'server.ts', '--production'], { env: { ...process.env, PORT: String(number), TOOLBOX_HOME: dir, TOOLBOX_MCP_TOKEN: token, TOOLBOX_DATA_FILE: dataFile, TOOLBOX_LOCK_FILE: lockFile, TOOLBOX_DEMO_DATA: 'off', ...extraEnv }, stdio: ['ignore', 'pipe', 'pipe'] });
     children.push(child);
     child.stdout?.on('data', b => { logs += String(b); });
     child.stderr?.on('data', b => { logs += String(b); });
@@ -69,10 +74,7 @@ async function gateway(extraEnv: Record<string, string> = {}) {
     throw new Error('Gateway startup timeout');
   }
   const child = await start();
-  const rpc = async (body: unknown, host = 'Codex CLI', route = '/api/mcp/messages') => {
-    const response = await authenticatedFetch(`${url}${route}`, { method: 'POST', headers: { ...auth, 'content-type': 'application/json', 'x-toolbox-host': host }, body: JSON.stringify(body) });
-    return { status: response.status, text: await response.text(), headers: response.headers };
-  };
+  const rpc = testMcpClient(url, auth, sessions);
   return { dir, child, start, url, rpc, logs: () => logs };
 }
 
@@ -176,6 +178,7 @@ networkTest('override persists; old, invalid, null and empty restored values ret
   await rest(g, 'settings/mcp-instructions', 'PUT', { instructions: 'operator-override-text' });
   let child = g.child;
   const file = path.join(g.dir, 'state.json');
+  await waitForGatewayState(file, state => state.mcpGatewayInstructions === 'operator-override-text');
   await stop(child);
   child = await g.start();
   expect((await init(g)).instructions === 'operator-override-text').toBe(true);
@@ -204,8 +207,9 @@ networkTest('disabled instructions disappear and return after reenable (6)', asy
 for (const scenario of ['quarantined', 'demo', 'fixture']) {
   networkTest(`persisted ${scenario} service contributes no instructions (7–8, 12)`, async () => {
     const g = await populated();
-    await stop(g.child);
     const file = path.join(g.dir, 'state.json');
+    await waitForGatewayState(file, state => ['alpha', 'beta', 'gamma'].every(id => state.servers.some((server: any) => server.id === id)));
+    await stop(g.child);
     const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
     const gamma = saved.servers.find((s: any) => s.id === 'gamma');
     if (scenario === 'quarantined') gamma.state = 'quarantined';
@@ -266,7 +270,7 @@ networkTest('in-flight downstream handshake never blocks host initialize (10)', 
   await add(g, 'alpha');
   await add(g, 'beta');
   // Delay starting the real gamma fixture, leaving POST awaiting its real handshake.
-  const fixture = path.resolve('tests/fixtures/instructions-mcp.ts');
+  const fixture = pathToFileURL(path.resolve('tests/fixtures/instructions-mcp.ts')).href;
   const pending = rest(g, 'servers', 'POST', {
     name: 'gamma', protocol: 'stdio', commandOrUrl: 'node', trustedCommand: true,
     args: ['--import', 'tsx/esm', '-e', `process.argv[2] = 'gamma'; setTimeout(() => import(${JSON.stringify(fixture)}), 2500)`],

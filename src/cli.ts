@@ -3,7 +3,7 @@ import 'dotenv/config';
 import { spawn } from 'node:child_process';
 import { mcpHeaders, mcpToken } from './server/mcpCredentials';
 import path from 'path';
-import readline from 'readline';
+import { runStdioBridge } from './cli/stdioBridge.mjs';
 import { fileURLToPath } from 'url';
 import {
   getCodexIntegrationStatus,
@@ -34,154 +34,12 @@ function hasFlag(args: string[], flag: string): boolean {
   return args.includes(flag);
 }
 
-async function subscribeNotifications(
-  baseUrl: string,
-  host: string,
-  abortSignal: AbortSignal
-): Promise<void> {
-  const sseUrl = `${baseUrl}/api/mcp/sse?host=${encodeURIComponent(host)}`;
-  while (!abortSignal.aborted) {
-    try {
-      const res = await fetch(sseUrl, {
-        headers: { ...mcpHeaders(), Accept: 'text/event-stream', 'X-Toolbox-Host': host },
-        signal: abortSignal,
-      });
-      if (!res.ok || !res.body) {
-        await new Promise((r) => setTimeout(r, 1500));
-        continue;
-      }
-
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = '';
-      let currentEvent = 'message';
-
-      while (!abortSignal.aborted) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-
-        let newlineIdx = buffer.indexOf('\n');
-        while (newlineIdx !== -1) {
-          const line = buffer.slice(0, newlineIdx).replace(/\r$/, '');
-          buffer = buffer.slice(newlineIdx + 1);
-          newlineIdx = buffer.indexOf('\n');
-
-          if (line === '') {
-            currentEvent = 'message';
-          } else if (line.startsWith('event:')) {
-            currentEvent = line.slice(6).trim();
-          } else if (line.startsWith('data:') && currentEvent === 'message') {
-            const payload = line.slice(5).trim();
-            if (payload.startsWith('{')) {
-              process.stdout.write(`${payload}\n`);
-            }
-          }
-        }
-      }
-    } catch {
-      if (abortSignal.aborted) break;
-      await new Promise((r) => setTimeout(r, 1500));
-    }
-  }
-}
-
 async function runStdioProxy(args: string[]): Promise<void> {
-  const host = getFlagValue(args, '--host') || 'codex';
+  const host = getFlagValue(args, '--host') || process.env.TOOLBOX_HOST || 'codex';
   const port = Number(getFlagValue(args, '--port') || process.env.PORT || 3000);
-
-  const { baseUrl } = await ensureDaemonRunning({
-    port,
-    workspaceRoot: WORKSPACE_ROOT,
-  });
-
-  const abortController = new AbortController();
-  void subscribeNotifications(baseUrl, host, abortController.signal);
-
-  const rl = readline.createInterface({
-    input: process.stdin,
-    crlfDelay: Infinity,
-  });
-
-  let inFlight = Promise.resolve();
-
-  rl.on('line', (rawLine) => {
-    const line = rawLine.trim();
-    if (!line) return;
-
-    inFlight = inFlight.then(async () => {
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(line);
-      } catch {
-        process.stdout.write(
-          `${JSON.stringify({
-            jsonrpc: '2.0',
-            id: null,
-            error: { code: -32700, message: 'Parse error: invalid JSON on stdin.' },
-          })}\n`
-        );
-        return;
-      }
-
-      try {
-        const res = await fetch(`${baseUrl}/api/mcp?host=${encodeURIComponent(host)}`, {
-          method: 'POST',
-          headers: {
-            ...mcpHeaders(),
-            'Content-Type': 'application/json',
-            Accept: 'application/json',
-            'X-Toolbox-Host': host,
-          },
-          body: JSON.stringify(parsed),
-        });
-
-        if (res.status === 202 || res.status === 204) {
-          return;
-        }
-        const text = await res.text();
-        if (text.trim()) {
-          process.stdout.write(`${text.trim()}\n`);
-        }
-      } catch (err) {
-        const reqId =
-          parsed && typeof parsed === 'object' && 'id' in parsed
-            ? (parsed as { id?: unknown }).id ?? null
-            : null;
-        if (reqId !== null) {
-          process.stdout.write(
-            `${JSON.stringify({
-              jsonrpc: '2.0',
-              id: reqId,
-              error: {
-                code: -32006,
-                message: `Gateway forward error: ${err instanceof Error ? err.message : String(err)}`,
-              },
-            })}\n`
-          );
-        }
-      }
-    });
-  });
-
-  rl.on('close', () => {
-    inFlight.finally(() => {
-      abortController.abort();
-      process.exit(0);
-    });
-  });
-
-  process.on('SIGINT', () => {
-    abortController.abort();
-    process.exit(0);
-  });
-  process.on('SIGTERM', () => {
-    abortController.abort();
-    process.exit(0);
-  });
+  const { baseUrl } = await ensureDaemonRunning({ port, workspaceRoot: WORKSPACE_ROOT });
+  await runStdioBridge({ baseUrl, host, credentials: mcpHeaders });
 }
-
-
 function gatewayUrlFromPort(port: number): string {
   return (process.env.TOOLBOX_GATEWAY_URL || `http://127.0.0.1:${port}`).replace(/\/$/, '');
 }

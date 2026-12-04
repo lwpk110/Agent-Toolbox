@@ -1,3 +1,4 @@
+import { testMcpClient } from './helpers/mcpClient';
 import crypto from 'node:crypto';
 import { afterEach, expect, test } from 'bun:test';
 import { spawn, type ChildProcess } from 'node:child_process';
@@ -56,7 +57,9 @@ async function gateway(extraEnv: Record<string, string> = {}) {
   const dataFile = path.join(dir, 'state.json');
   const lockFile = path.join(dir, 'toolbox.lock.json');
   let logs = '';
+  const sessions = new Map<string, Promise<string>>();
   async function start() {
+    sessions.clear();
     const child = spawn('node', ['--import', 'tsx/esm', 'server.ts', '--production'], { env: { ...process.env, PORT: String(number), TOOLBOX_MCP_TOKEN: token, TOOLBOX_DATA_FILE: dataFile, TOOLBOX_LOCK_FILE: lockFile, TOOLBOX_DEMO_DATA: 'off', ...extraEnv }, stdio: ['ignore', 'pipe', 'pipe'] });
     children.push(child);
     child.stdout?.on('data', b => { logs += String(b); });
@@ -69,10 +72,7 @@ async function gateway(extraEnv: Record<string, string> = {}) {
     throw new Error('Gateway startup timeout');
   }
   const child = await start();
-  const rpc = async (body: unknown, host = 'Codex CLI', route = '/api/mcp/messages') => {
-    const response = await authenticatedFetch(`${url}${route}`, { method: 'POST', headers: { ...auth, 'content-type': 'application/json', 'x-toolbox-host': host }, body: JSON.stringify(body) });
-    return { status: response.status, text: await response.text(), headers: response.headers };
-  };
+  const rpc = testMcpClient(url, auth, sessions);
   return { dir, child, start, url, rpc, logs: () => logs };
 }
 

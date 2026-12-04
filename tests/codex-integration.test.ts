@@ -16,7 +16,6 @@ import {
   toWslMountPath,
   uninstallAgentToolboxFromCodex,
 } from '../src/server/adapters/codex';
-import { ensureDaemonRunning } from '../src/server/daemonLock';
 
 const WORKSPACE_ROOT = path.resolve(import.meta.dirname, '..');
 
@@ -161,9 +160,15 @@ rl.on('line', (line) => {
   );
 
   // Start the daemon on testPort via ensureDaemonRunning
-  const daemon = await ensureDaemonRunning({ port: testPort, workspaceRoot: WORKSPACE_ROOT });
+  const launch = spawnSync('node', ['--import', 'tsx/esm', '--input-type=module', '-e', `
+    import { ensureDaemonRunning } from './src/server/daemonLock.ts';
+    const daemon = await ensureDaemonRunning({ port: Number(process.argv[1]), workspaceRoot: process.cwd() });
+    process.stdout.write(JSON.stringify(daemon));
+  `, String(testPort)], { cwd: WORKSPACE_ROOT, encoding: 'utf8' });
+  assert.equal(launch.status, 0, launch.stderr);
+  const daemon = JSON.parse(launch.stdout) as { baseUrl: string };
   const proxy = spawn(
-    process.execPath,
+    'node',
     [path.join(WORKSPACE_ROOT, 'bin', 'stdio-proxy.mjs'), '--host', 'codex', '--port', String(new URL(daemon.baseUrl).port)],
     {
       cwd: WORKSPACE_ROOT,
@@ -259,7 +264,7 @@ rl.on('line', (line) => {
       body: JSON.stringify({
         name: 'echo-test',
         protocol: 'stdio',
-        commandOrUrl: process.execPath,
+        commandOrUrl: 'node',
         args: [mockDownstreamPath],
         defaultMode: 'lazy',
       }),

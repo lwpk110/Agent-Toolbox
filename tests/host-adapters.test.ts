@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { initializeMcp, initializeRequest, mcpEventReader, postMcp } from './helpers/mcpClient';
 
 const token = crypto.randomUUID();
 const auth = { Authorization: `Bearer ${token}` };
@@ -265,9 +266,10 @@ async function hideDemo(url: string) {
 }
 
 async function rpc(url: string, id: string, method: string, params?: Record<string, unknown>, headers: Record<string, string> = auth) {
+  const session = await initializeMcp(url, headers);
   const response = await authenticatedFetch(url, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', ...headers },
+    headers: { 'content-type': 'application/json', ...headers, 'Mcp-Session-Id': session },
     body: JSON.stringify({ jsonrpc: '2.0', id, method, ...(params ? { params } : {}) }),
   });
   return response.json() as Promise<any>;
@@ -306,6 +308,7 @@ async function stdioCall(entry: { command: string; args: string[] }, env: NodeJS
     onData();
     bridge.stdin?.write(`${JSON.stringify({ jsonrpc: '2.0', id: requestId, ...message })}\n`);
   });
+  expect((await request(`${id}-init`, { ...initializeRequest, id: `${id}-init` })).result.serverInfo.name).toBe('agent-toolbox');
   const listed = await request(`${id}-list`, { method: 'tools/list' });
   expect(listed.result.tools.some((tool: any) => tool.name === 'fixture__echo')).toBe(true);
   const called = await request(`${id}-call`, { method: 'tools/call', params: {
@@ -341,14 +344,27 @@ networkTest('Claude Code SSE config lists and calls through the written endpoint
   const sseUrl = config.mcpServers['agent-toolbox'].url as string;
   const stream = await authenticatedFetch(sseUrl, { headers: { ...config.mcpServers['agent-toolbox'].headers, Accept: 'text/event-stream' } });
   expect(stream.ok).toBe(true);
-  stream.body?.cancel();
-  const messages = new URL('/api/mcp/messages?host=claude-code', url).toString();
-  const listed = await rpc(messages, 'claude-sse-list', 'tools/list', undefined, config.mcpServers['agent-toolbox'].headers);
-  expect(listed.result.tools.some((tool: any) => tool.name === 'fixture__echo')).toBe(true);
-  const called = await rpc(messages, 'claude-sse-call', 'tools/call', {
-    name: 'fixture__echo', arguments: { text: 'hello-from-claude-sse' },
-  }, config.mcpServers['agent-toolbox'].headers);
-  expect(JSON.parse(called.result.content[0].text).content[0].text).toBe('hello-from-claude-sse');
+  const events = mcpEventReader(stream);
+  try {
+    const endpoint = await events.next();
+    expect(endpoint?.type).toBe('endpoint');
+    const messages = new URL(endpoint!.data, url).toString();
+    const request = async (body: { id: string; [key: string]: unknown }) => {
+      const response = await postMcp(messages, config.mcpServers['agent-toolbox'].headers, body);
+      expect(response.status).toBe(202);
+      for (let event = await events.next(); event; event = await events.next()) {
+        const reply = JSON.parse(event.data);
+        if (reply.id === body.id) return reply;
+      }
+      throw new Error('Legacy SSE stream closed before JSON-RPC reply');
+    };
+    expect((await request(initializeRequest)).result.serverInfo.name).toBe('agent-toolbox');
+    const listed = await request({ jsonrpc: '2.0', id: 'claude-sse-list', method: 'tools/list' });
+    expect(listed.result.tools.some((tool: any) => tool.name === 'fixture__echo')).toBe(true);
+    const called = await request({ jsonrpc: '2.0', id: 'claude-sse-call', method: 'tools/call',
+      params: { name: 'fixture__echo', arguments: { text: 'hello-from-claude-sse' } } });
+    expect(JSON.parse(called.result.content[0].text).content[0].text).toBe('hello-from-claude-sse');
+  } finally { await events.close(); }
   await auditHas(url, 'claude-sse-call', 'Claude Code');
 });
 
@@ -434,7 +450,7 @@ networkTest('console snippets match the official install output for the three ho
   });
   expect(visibility.ok).toBe(true);
   const state: any = await (await authenticatedFetch(`${url}/api/v1/state`)).json();
-  const snippet = (id: string) => state.data.hosts.find((host: any) => host.id === id).configSnippet as string;
+  const snippet = (id: string) => (state.data.hosts.find((host: any) => host.id === id).configSnippet as string).replaceAll('\\\\', '/');
   for (const id of ['claude', 'antigravity', 'opencode', 'codex']) expect(snippet(id).includes(auth.Authorization)).toBe(true);
   expect(snippet('claude')).toContain('agent-toolbox install --host claude');
   expect(snippet('claude')).toContain('bin/stdio-proxy.mjs');
@@ -495,6 +511,7 @@ networkTest('Claude HTTP and Codex HTTP written credentials call a real downstre
       headers = { Authorization: JSON.parse(toml.match(/Authorization = ("[^"]*")/)![1]) };
     }
     // Supply only the written headers; no fallback authentication.
+    headers['Mcp-Session-Id'] = await initializeMcp(endpoint, headers);
     const request = async (method: string, params?: unknown) => {
       const response = await authenticatedFetch(endpoint, { method: 'POST', headers: { ...headers, 'content-type': 'application/json' },
         body: JSON.stringify({ jsonrpc: '2.0', id: method, method, params }) });

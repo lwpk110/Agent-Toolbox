@@ -6,6 +6,7 @@ import express from 'express';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import { handleMcpMessage, rpcError } from './src/server/mcpHandler';
+import { McpSessionManager, writeMcpEvent, type McpSession } from './src/server/mcpSessionManager';
 import fs from 'fs';
 import path from 'path';
 import net from 'node:net';
@@ -56,22 +57,40 @@ const BIND_ADDRESS = process.env.TOOLBOX_BIND_ADDRESS || '127.0.0.1';
 const ALLOW_UNAUTHENTICATED = process.argv.includes('--allow-unauthenticated');
 const isLoopback = (hostname: string) => ['localhost', '127.0.0.1', '[::1]', '::1'].includes(hostname.toLowerCase());
 const MCP_TOKEN = mcpToken();
-app.use(['/api/mcp', '/api/mcp/messages', '/api/mcp/sse'], (req, res, next) => {
-  if (!ALLOW_UNAUTHENTICATED && req.get('authorization') !== `Bearer ${MCP_TOKEN}`) {
-    res.status(401).json({ error: 'MCP authentication required' });
-    return;
-  }
+const hasMcpToken = (req: express.Request) => req.get('authorization') === `Bearer ${MCP_TOKEN}`;
+const MCP_CORS_HEADERS = {
+  'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
+  'Access-Control-Allow-Headers': 'Authorization, Content-Type, Mcp-Session-Id, Mcp-Protocol-Version, Last-Event-ID, X-Toolbox-Host',
+  'Access-Control-Expose-Headers': 'WWW-Authenticate, Mcp-Session-Id, Mcp-Protocol-Version',
+};
+app.all(['/api/mcp', '/api/mcp/messages', '/api/mcp/sse'], (req, res, next) => {
+  const origin = req.get('origin');
   try {
     const host = req.get('host') || '';
     const authority = new URL(`http://${host}`);
     if (!host || !isLoopback(authority.hostname) || authority.username || authority.password || authority.pathname !== '/' || authority.search || authority.hash) throw new Error();
-    const origin = req.get('origin');
     if (origin !== undefined) {
       const parsed = new URL(origin);
       if (!['http:', 'https:'].includes(parsed.protocol) || !isLoopback(parsed.hostname) || parsed.origin !== origin) throw new Error();
     }
   } catch {
     res.status(403).json({ error: 'MCP requires a local Host and Origin' });
+    return;
+  }
+  res.vary('Origin');
+  if (origin !== undefined) {
+    const headers = { ...MCP_CORS_HEADERS, 'Access-Control-Allow-Origin': origin };
+    for (const [name, value] of Object.entries(headers)) {
+      if (!res.hasHeader(name)) res.setHeader(name, value);
+    }
+    if (req.method === 'OPTIONS' && req.get('access-control-request-method')?.trim()) {
+      res.status(204).end();
+      return;
+    }
+  }
+  if (!ALLOW_UNAUTHENTICATED && !hasMcpToken(req)) {
+    res.setHeader('WWW-Authenticate', 'Bearer');
+    res.status(401).json({ error: 'MCP authentication required' });
     return;
   }
   next();
@@ -1900,156 +1919,203 @@ function normalizeMcpHostName(name: string): string {
     antigravity: 'Antigravity',
     opencode: 'OpenCode',
   };
-  if (canonicalNames[key]) return canonicalNames[key];
+  if (Object.hasOwn(canonicalNames, key)) return canonicalNames[key];
   return key.includes('codex') ? 'Codex CLI' : normalized;
 }
 
-function resolveMcpRequestHost(req: express.Request, sessionHost?: string): string {
-  const qHost = typeof req.query?.host === 'string' ? req.query.host.trim() : '';
-  const hHost = typeof req.headers['x-toolbox-host'] === 'string' ? req.headers['x-toolbox-host'].trim() : '';
-  const messages = Array.isArray(req.body) ? req.body : [req.body];
-  const clientName = messages.find(msg => msg?.method === 'initialize')?.params?.clientInfo?.name;
-  const requested = qHost || hHost || (typeof clientName === 'string' ? clientName : '') || sessionHost || 'Codex CLI';
-  return normalizeMcpHostName(requested);
+function explicitMcpHost(req: express.Request): string | undefined {
+  const query = typeof req.query?.host === 'string' ? req.query.host.trim() : '';
+  const host = query || req.get('x-toolbox-host')?.trim();
+  return host ? normalizeMcpHostName(host) : undefined;
 }
 
-// Progress has a dedicated session registry; gateway-event remains list_changed only.
-const mcpProgressStreams = new Map<string, Set<express.Response>>();
-function sendMcpProgress(sessionId: string | undefined, notification: unknown): boolean {
-  if (!sessionId) return false;
-  let sent = false;
-  for (const stream of mcpProgressStreams.get(sessionId) || []) {
-    if (!stream.destroyed && !stream.writableEnded) {
-      stream.write(`event: message\ndata: ${JSON.stringify(notification)}\n\n`);
-      sent = true;
+const mcpSessions = new McpSessionManager();
+const mcpOwner = (req: express.Request): McpSession['owner'] => hasMcpToken(req) ? 'token' : 'anonymous';
+const sessionError = (res: express.Response, status: number, message: string) =>
+  res.status(status).json(rpcError(null, -32000, message));
+const sessionNotFound = (res: express.Response) => sessionError(res, 404, 'Session not found');
+
+function ownsMcpSession(req: express.Request, session: McpSession) {
+  const host = explicitMcpHost(req);
+  return session.owner === mcpOwner(req) && (host === undefined || host === session.host);
+}
+
+interface McpGetStream {
+  response: express.Response;
+  session?: McpSession;
+  bind(session: McpSession): void;
+}
+
+interface LegacyMcpStream extends McpGetStream {
+  host?: string;
+  owner: McpSession['owner'];
+  initializing: boolean;
+  handshakeTimeout: ReturnType<typeof setTimeout>;
+}
+
+const legacyMcpStreams = new Map<string, LegacyMcpStream>();
+
+function openMcpGetStream(response: express.Response, onClose?: () => void): McpGetStream {
+  const stream: McpGetStream = {
+    response,
+    bind(session) {
+      stream.session = session;
+      session.streams.add(response);
+      session.activity = performance.now();
+      gatewayStore.recordHostHeartbeat(session.host, { sessionDelta: 1 });
+    },
+  };
+  const keepalive = setInterval(() => {
+    if (stream.session) {
+      if (mcpSessions.get(stream.session.id) !== stream.session) {
+        response.end();
+        return;
+      }
+      stream.session.activity = performance.now();
     }
-  }
-  return sent;
+    response.write(': ping\n\n');
+  }, 25000);
+  response.once('close', () => {
+    clearInterval(keepalive);
+    if (stream.session) {
+      stream.session.streams.delete(response);
+      stream.session.activity = performance.now();
+      gatewayStore.recordHostHeartbeat(stream.session.host, { sessionDelta: -1 });
+    }
+    onClose?.();
+  });
+  return stream;
 }
 
-function attachMcpNotificationStream(req: express.Request, res: express.Response, sendEndpointEvent: boolean) {
-  const hostName = resolveMcpRequestHost(req);
-  gatewayStore.recordHostHeartbeat(hostName, { sessionDelta: 1 });
-
+function openMcpEventResponse(res: express.Response) {
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache');
-  res.setHeader('Connection', 'keep-alive');
-  res.flushHeaders?.();
-  if (sendEndpointEvent) {
-    res.write(`event: endpoint\ndata: /api/mcp/messages?host=${encodeURIComponent(hostName)}\n\n`);
-  }
-
-  const onEvent = (evt: { type: string; payload: unknown }) => {
-    if (evt.type === 'skill.mounted' || evt.type === 'skill.unmounted' || evt.type === 'tool.updated' || evt.type.startsWith('server.') || evt.type.startsWith('quarantine.')) {
-      const notification = {
-        jsonrpc: '2.0',
-        method: 'notifications/tools/list_changed',
-        params: evt.payload,
-      };
-      res.write(`event: message\ndata: ${JSON.stringify(notification)}\n\n`);
-    }
-  };
-  gatewayStore.events.on('gateway-event', onEvent);
-  const sessionId = req.get('mcp-session-id');
-  if (sessionId) {
-    const streams = mcpProgressStreams.get(sessionId) || new Set<express.Response>();
-    streams.add(res);
-    mcpProgressStreams.set(sessionId, streams);
-  }
-  const keepalive = setInterval(() => res.write(': ping\n\n'), 25000);
-  req.on('close', () => {
-    clearInterval(keepalive);
-    gatewayStore.events.off('gateway-event', onEvent);
-    if (sessionId) {
-      const streams = mcpProgressStreams.get(sessionId);
-      streams?.delete(res);
-      if (!streams?.size) mcpProgressStreams.delete(sessionId);
-    }
-    gatewayStore.recordHostHeartbeat(hostName, { sessionDelta: -1 });
-  });
+  res.flushHeaders();
 }
 
-const mcpClients = new Map<string, string>();
-
-function rememberMcpSession(body: unknown, response: unknown, sessionId: string, hostName: string): boolean {
-  const messages = Array.isArray(body) ? body : [body];
-  const initialized = response && (Array.isArray(response)
-    ? response.some(item => item.result?.serverInfo)
-    : (response as any).result?.serverInfo);
-  if (!messages.some(msg => msg?.method === 'initialize') || !initialized) return false;
-  if (mcpClients.size >= 256) mcpClients.delete(mcpClients.keys().next().value!);
-  mcpClients.set(sessionId, hostName);
-  return true;
-}
-
-app.get('/api/mcp', (req, res) => {
-  attachMcpNotificationStream(req, res, false);
+gatewayStore.events.on('gateway-event', ({ type }: { type: string }) => {
+  if (['skill.mounted', 'skill.unmounted', 'skill.updated', 'tool.updated', 'host.scope_changed', 'settings.changed',
+    'server.added', 'server.updated', 'server.deleted', 'server.disconnected', 'quarantine.detected', 'quarantine.resolved'].includes(type)) {
+    mcpSessions.broadcast({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
+  }
 });
 
-app.post('/api/mcp', async (req, res) => {
-  const incomingSession = req.headers['mcp-session-id'];
-  const sessionId = typeof incomingSession === 'string' && incomingSession.trim()
-    ? incomingSession.trim()
-    : crypto.randomUUID();
-  const hostName = resolveMcpRequestHost(req, mcpClients.get(sessionId));
+function getMcp(req: express.Request, res: express.Response, legacyHandshake: boolean) {
+  const id = req.get('mcp-session-id');
+  if (id !== undefined) {
+    const session = mcpSessions.get(id);
+    if (!session || !ownsMcpSession(req, session)) return sessionNotFound(res);
+    openMcpGetStream(res).bind(session);
+    openMcpEventResponse(res);
+    return;
+  }
+  if (!legacyHandshake) return sessionError(res, 400, 'Missing session ID');
+
+  // Legacy SSE clients need an endpoint before initialize and cannot read the POST session header.
+  if (legacyMcpStreams.size >= mcpSessions.capacity) return sessionError(res, 503, 'MCP session capacity reached');
+  const streamId = crypto.randomUUID();
+  const handshakeTimeout = setTimeout(() => res.end(), 30_000);
+  const stream: LegacyMcpStream = Object.assign(openMcpGetStream(res, () => {
+    clearTimeout(handshakeTimeout);
+    legacyMcpStreams.delete(streamId);
+    if (stream.session) mcpSessions.end(stream.session);
+  }), { host: explicitMcpHost(req), owner: mcpOwner(req), initializing: false, handshakeTimeout });
+  legacyMcpStreams.set(streamId, stream);
+  openMcpEventResponse(res);
+  const query = new URLSearchParams({ stream: streamId });
+  if (stream.host) query.set('host', stream.host);
+  res.write(`event: endpoint\ndata: /api/mcp/messages?${query}\n\n`);
+}
+
+app.get('/api/mcp', (req, res) => getMcp(req, res, false));
+app.get('/api/mcp/sse', (req, res) => getMcp(req, res, true));
+
+async function postMcp(req: express.Request, res: express.Response, streamable: boolean) {
+  const id = req.get('mcp-session-id');
+  const requestedHost = explicitMcpHost(req);
+  let legacy: LegacyMcpStream | undefined;
+  if (!streamable && req.query.stream !== undefined) {
+    legacy = typeof req.query.stream === 'string' ? legacyMcpStreams.get(req.query.stream) : undefined;
+    if (!legacy || legacy.owner !== mcpOwner(req) || legacy.response.writableEnded ||
+      (requestedHost && legacy.host && requestedHost !== legacy.host)) return sessionNotFound(res);
+  }
+  const existingSession = id === undefined ? legacy?.session : mcpSessions.get(id);
+  if ((id !== undefined && (!existingSession || (legacy && existingSession !== legacy.session))) ||
+    (existingSession && !ownsMcpSession(req, existingSession))) return sessionNotFound(res);
+
+  const messages = Array.isArray(req.body) ? req.body : [req.body];
+  const initializing = messages.length > 0 && messages.every(msg => msg?.method === 'initialize');
+  if (!existingSession) {
+    if (!initializing) return sessionError(res, 400, 'Missing session ID');
+    if (legacy?.initializing || !mcpSessions.reserveInitialization()) {
+      return sessionError(res, 503, 'MCP session capacity reached');
+    }
+    if (legacy) legacy.initializing = true;
+  } else {
+    existingSession.inFlight++;
+    existingSession.activity = performance.now();
+    res.setHeader('Mcp-Session-Id', existingSession.id);
+  }
+
+  const clientName = messages[0]?.params?.clientInfo?.name;
+  const host = existingSession?.host || legacy?.host || requestedHost ||
+    (typeof clientName === 'string' && normalizeMcpHostName(clientName)) || 'Codex CLI';
   const cleanups: Array<() => void> = [];
-  let streaming = false;
-  res.setHeader('Mcp-Session-Id', sessionId);
   const cleanup = () => { for (const close of cleanups.splice(0)) close(); };
-  res.on('close', cleanup);
+  res.once('close', cleanup);
+  let streaming = false;
   try {
-    const response = await handleMcpMessage(req.body, { hostName, sessionId,
+    const result = await handleMcpMessage(req.body, {
+      hostName: host, sessionId: existingSession?.id, sessionSignal: existingSession?.lifetime.signal,
       onResponseWritten: close => cleanups.push(close),
       startProgress: () => {
-        if (!res.destroyed) {
+        if (!existingSession || existingSession.lifetime.signal.aborted) return () => false;
+        if (!streamable) return notification => mcpSessions.send(existingSession, notification);
+        if (!streaming && !res.destroyed) {
           streaming = true;
-          res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
-          res.setHeader('Cache-Control', 'no-cache');
-          res.flushHeaders();
+          openMcpEventResponse(res);
         }
-        return notification => {
-          if (res.destroyed || res.writableEnded) return false;
-          res.write(`event: message\ndata: ${JSON.stringify(notification)}\n\n`);
-          return true;
-        };
+        return notification => !existingSession.lifetime.signal.aborted && writeMcpEvent(res, notification);
       },
     });
-    rememberMcpSession(req.body, response, sessionId, hostName);
-    if (streaming) {
-      if (response !== null) res.write(`event: message\ndata: ${JSON.stringify(response)}\n\n`);
-      cleanup();
-      res.end();
-    } else if (response === null) res.status(202).end();
-    else res.json(response);
-  } finally { cleanup(); }
-});
-
-app.delete('/api/mcp', (_req, res) => {
-  res.status(204).end();
-});
-
-app.get('/api/mcp/sse', (req, res) => {
-  attachMcpNotificationStream(req, res, true);
-});
-
-app.post(['/api/mcp/messages', '/api/mcp/sse'], async (req, res) => {
-  const sessionId = req.get('mcp-session-id') || undefined;
-  const hostName = resolveMcpRequestHost(req, sessionId ? mcpClients.get(sessionId) : undefined);
-  const cleanups: Array<() => void> = [];
-  const cleanup = () => { for (const close of cleanups.splice(0)) close(); };
-  res.on('close', cleanup);
-  try {
-    const response = await handleMcpMessage(req.body, { hostName, sessionId,
-      onResponseWritten: close => cleanups.push(close),
-      startProgress: () => notification => sendMcpProgress(sessionId, notification),
-    });
-    const initializedSessionId = crypto.randomUUID();
-    if (rememberMcpSession(req.body, response, initializedSessionId, hostName)) {
-      res.setHeader('mcp-session-id', initializedSessionId);
+    if (res.destroyed) return;
+    if (!existingSession && (Array.isArray(result) ? result : [result]).some(reply => reply?.result?.serverInfo)) {
+      if (legacy && (legacy.response.destroyed || legacy.response.writableEnded)) return sessionNotFound(res);
+      const session = mcpSessions.issue(host, mcpOwner(req));
+      if (legacy) {
+        clearTimeout(legacy.handshakeTimeout);
+        legacy.bind(session);
+      }
+      res.setHeader('Mcp-Session-Id', session.id);
     }
-    if (response === null) res.status(202).end();
-    else res.json(response);
-  } finally { cleanup(); }
+    if (streaming) {
+      if (result !== null && !existingSession?.lifetime.signal.aborted) writeMcpEvent(res, result);
+      res.end();
+    } else if (legacy) {
+      if (result !== null && !existingSession?.lifetime.signal.aborted) writeMcpEvent(legacy.response, result);
+      res.status(202).end();
+    } else if (result === null) res.status(202).end();
+    else res.json(result);
+  } finally {
+    cleanup();
+    if (!existingSession) {
+      mcpSessions.releaseInitialization();
+      if (legacy) legacy.initializing = false;
+    } else {
+      existingSession.inFlight--;
+      existingSession.activity = performance.now();
+    }
+  }
+}
+
+app.post('/api/mcp', (req, res, next) => postMcp(req, res, true).catch(next));
+app.post(['/api/mcp/messages', '/api/mcp/sse'], (req, res, next) => postMcp(req, res, false).catch(next));
+
+app.delete('/api/mcp', (req, res) => {
+  const session = mcpSessions.get(req.get('mcp-session-id') ?? '');
+  if (!session || !ownsMcpSession(req, session)) return sessionNotFound(res);
+  mcpSessions.end(session);
+  res.status(204).end();
 });
 
 /* ---------- Engineering Docs & Prototype Routes ---------- */
