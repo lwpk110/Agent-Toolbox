@@ -30,8 +30,6 @@ const initialize = await rpc({ jsonrpc: '2.0', id: 'initialize', method: 'initia
 child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
 const list = await rpc({ jsonrpc: '2.0', id: 'list', method: 'tools/list' });
 const call = await rpc({ jsonrpc: '2.0', id: 'echo', method: 'tools/call', params: { name: 'fixture__echo', arguments: { text: 'hello-from-stdio' } } });
-// Allow the initial SSE subscription (restarted with initialize's client identity) to settle.
-await new Promise(r => setTimeout(r, 650));
 const notice = next(msg => msg.method === 'notifications/tools/list_changed');
 await rpc({ jsonrpc: '2.0', id: 'mount', method: 'tools/call', params: { name: 'toolbox__load_skill', arguments: { skillId: 'security-owasp-auditor' } } });
 const notification = await notice;

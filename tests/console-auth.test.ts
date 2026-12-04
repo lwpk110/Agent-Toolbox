@@ -1,3 +1,4 @@
+import { testMcpClient } from './helpers/mcpClient';
 import crypto from 'node:crypto';
 import { afterEach, expect, test } from 'bun:test';
 import { spawn, type ChildProcess } from 'node:child_process';
@@ -56,7 +57,9 @@ async function gateway(extraEnv: Record<string, string> = {}, flags: string[] = 
   const dataFile = path.join(dir, 'state.json');
   const lockFile = path.join(dir, 'toolbox.lock.json');
   let logs = '';
+  const sessions = new Map<string, Promise<string>>();
   async function start() {
+    sessions.clear();
     const child = spawn('node', ['--import', 'tsx/esm', 'server.ts', '--production', ...flags], { env: { ...process.env, PORT: String(number), TOOLBOX_MCP_TOKEN: token, TOOLBOX_HOME: dir, TOOLBOX_DATA_FILE: dataFile, TOOLBOX_LOCK_FILE: lockFile, TOOLBOX_DEMO_DATA: 'off', ...extraEnv }, stdio: ['ignore', 'pipe', 'pipe'] });
     children.push(child);
     child.stdout?.on('data', b => { logs += String(b); });
@@ -69,10 +72,7 @@ async function gateway(extraEnv: Record<string, string> = {}, flags: string[] = 
     throw new Error('Gateway startup timeout');
   }
   const child = await start();
-  const rpc = async (body: unknown, host = 'Codex CLI', route = '/api/mcp/messages') => {
-    const response = await fetch(`${url}${route}`, { method: 'POST', headers: { ...auth, 'content-type': 'application/json', 'x-toolbox-host': host }, body: JSON.stringify(body) });
-    return { status: response.status, text: await response.text(), headers: response.headers };
-  };
+  const rpc = testMcpClient(url, auth, sessions);
   return { dir, child, start, url, rpc, logs: () => logs };
 }
 
@@ -113,7 +113,7 @@ networkTest('sensitive reads and unknown routes require credentials (seam 3)', a
 });
 const echoServer = (name = 'console-echo') => ({ name, protocol: 'stdio', commandOrUrl: 'node', args: ['--import', 'tsx/esm', path.resolve('tests/fixtures/echo-mcp.ts')], defaultMode: 'pinned', connectOnStart: true });
 async function rpc(g: Gateway, method: string, params: unknown = {}) {
-  return (await request(g, '/api/mcp', 'POST', { jsonrpc: '2.0', id: crypto.randomUUID(), method, params }, auth)).json();
+  return JSON.parse((await g.rpc({ jsonrpc: '2.0', id: crypto.randomUUID(), method, params }, 'Codex CLI', '/api/mcp')).text);
 }
 networkTest('Host and Origin gates reject attacks but Bearer can manage real downstreams (seam 4)', async () => {
   const g = await gateway(); const before = await state(g);

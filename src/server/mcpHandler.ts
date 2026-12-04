@@ -142,7 +142,9 @@ export function createMcpHandler(store: GatewayStore) {
     const tracked = isCancellableMethod(msg.method) && (typeof msg.id === 'string' || Number.isInteger(msg.id));
     if (tracked) { calls.set(msg.id, controller); inFlight.set(key, calls); }
     try {
-      return await mcpCancellation.run(controller.signal, () => execute(msg, context, controller.signal));
+      const signal = context.sessionSignal ? AbortSignal.any([context.sessionSignal, controller.signal]) : controller.signal;
+      if (signal.aborted) return null;
+      return await mcpCancellation.run(signal, () => execute(msg, context, signal));
     } finally {
       if (calls.get(msg.id) === controller) calls.delete(msg.id);
       if (!calls.size) inFlight.delete(key);

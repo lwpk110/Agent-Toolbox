@@ -185,7 +185,13 @@ process.stdin.resume();`);
     body: JSON.stringify({ name: 'process-tree-fixture', protocol: 'stdio', commandOrUrl: process.execPath, args: [fixture], env: { PID_MARKER: marker }, defaultMode: 'pinned', connectOnStart: true }) });
   expect(add.ok).toBe(true);
   // Trigger a real stdio connect using JSON-RPC tools/list.
-  const rpc = await g.request('/api/mcp', { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+  const headers = { Authorization: `Bearer ${token}`, 'content-type': 'application/json' };
+  const init = await g.request('/api/mcp', { method: 'POST', headers,
+    body: JSON.stringify({ jsonrpc: '2.0', id: 'init', method: 'initialize', params: {
+      protocolVersion: '2025-06-18', clientInfo: { name: 'Codex CLI' },
+    } }) });
+  expect(init.ok).toBe(true);
+  const rpc = await g.request('/api/mcp', { method: 'POST', headers: { ...headers, 'Mcp-Session-Id': init.headers.get('Mcp-Session-Id')! },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }) });
   expect(rpc.ok).toBe(true);
   for (let i = 0; i < 100 && !fs.existsSync(marker); i++) await delay(25);

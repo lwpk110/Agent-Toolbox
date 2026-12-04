@@ -171,8 +171,11 @@ export interface ToolboxLockfile {
 
 - **Stdio 转发入口**：`npx agent-toolbox serve --stdio`（URI 标识：`stdio://agent-toolbox`）
 - **Streamable HTTP / SSE 入口**：
-  - SSE 事件流：`GET http://127.0.0.1:3000/api/mcp/sse`
-  - JSON-RPC 上行：`POST http://127.0.0.1:3000/api/mcp/messages`
+  - Streamable HTTP 使用 `POST /api/mcp` 发送 JSON-RPC，使用 `GET /api/mcp` 接收通知，使用 `DELETE /api/mcp` 结束会话并关闭通知流。
+  - 首次 `initialize` 成功后，网关通过 `Mcp-Session-Id` 响应头签发会话 ID。后续请求须携带同一 ID。网关对缺少 ID 的请求返回 `400`，对无效或已结束的 ID 返回 `404`，对会话已满时的新建请求返回 `503`。
+  - `TOOLBOX_MAX_MCP_SESSIONS` 默认是 256。没有进行中的请求或打开的 GET 流时，会话可在 `TOOLBOX_MCP_SESSION_IDLE_MS` 毫秒后过期，默认值为 300000，设为 0 可禁用。
+  - Stdio 桥使用 `POST /api/mcp/messages` 和绑定会话 ID 的 `GET /api/mcp/sse`。传统 SSE 客户端可先打开 `GET /api/mcp/sse`，再通过 `endpoint` 事件提供的地址发送 `initialize`。
+  - 三个 MCP 端点为通过现有回环 Origin 校验的浏览器请求返回 CORS 头。真正的预检请求可在 Bearer 鉴权前完成。
 
 ### 3.2 内置 6 大核心元工具契约
 

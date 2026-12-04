@@ -13,6 +13,7 @@ export function isProgressToken(value: unknown): value is string | number {
 export interface McpCallContext {
   hostName?: string;
   sessionId?: string;
+  sessionSignal?: AbortSignal;
   startProgress?: () => ((notification: unknown) => boolean);
   onResponseWritten?: (cleanup: () => void) => void;
 }

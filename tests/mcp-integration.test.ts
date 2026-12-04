@@ -1,3 +1,4 @@
+import { initializeMcp, testMcpClient } from './helpers/mcpClient';
 import crypto from 'node:crypto';
 import { afterEach, expect, test } from 'bun:test';
 import { spawn, type ChildProcess } from 'node:child_process';
@@ -56,7 +57,9 @@ async function gateway(extraEnv: Record<string, string> = {}) {
   const dataFile = path.join(dir, 'state.json');
   const lockFile = path.join(dir, 'toolbox.lock.json');
   let logs = '';
+  const sessions = new Map<string, Promise<string>>();
   async function start() {
+    sessions.clear();
     const child = spawn('node', ['--import', 'tsx/esm', 'server.ts', '--production'], { env: { ...process.env, PORT: String(number), TOOLBOX_MCP_TOKEN: token, TOOLBOX_DATA_FILE: dataFile, TOOLBOX_LOCK_FILE: lockFile, TOOLBOX_DEMO_DATA: 'off', ...extraEnv }, stdio: ['ignore', 'pipe', 'pipe'] });
     children.push(child);
     child.stdout?.on('data', b => { logs += String(b); });
@@ -69,10 +72,7 @@ async function gateway(extraEnv: Record<string, string> = {}) {
     throw new Error(`Gateway startup timeout: ${logs}`);
   }
   const child = await start();
-  const rpc = async (body: unknown, host = 'Codex CLI', route = '/api/mcp/messages') => {
-    const response = await authenticatedFetch(`${url}${route}`, { method: 'POST', headers: { ...auth, 'content-type': 'application/json', 'x-toolbox-host': host }, body: JSON.stringify(body) });
-    return { status: response.status, text: await response.text(), headers: response.headers };
-  };
+  const rpc = testMcpClient(url, auth, sessions);
   return { dir, child, start, url, rpc, logs: () => logs };
 }
 
@@ -676,7 +676,7 @@ networkTest('stdio SSE parser relays fragmented CRLF events and reconnects after
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-sse-'));
   dirs.push(dir);
   const output = path.join(dir, 'sse.json');
-  const child = spawn('node', ['--import', 'tsx/esm', 'tests/fixtures/check-sse-reconnect.ts', output], { env: { ...process.env, TOOLBOX_MCP_TOKEN: token }, stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn('node', ['--import', 'tsx/esm', 'tests/fixtures/check-sse-reconnect.ts', output], { env: { ...process.env, BUN_TEST_EXECUTABLE: process.execPath, TOOLBOX_MCP_TOKEN: token }, stdio: ['ignore', 'pipe', 'pipe'] });
   children.push(child);
   let logs = '';
   child.stderr?.on('data', b => { logs += String(b); });
@@ -762,6 +762,7 @@ networkTest('loopback startup accepts authenticated real tools with local or abs
     for (const origin of [undefined, 'http://localhost:1234', 'http://127.0.0.1:1234', 'http://[::1]:1234']) {
       const headers: Record<string, string> = { ...auth, 'content-type': 'application/json' };
       if (origin) headers.Origin = origin;
+      headers['Mcp-Session-Id'] = await initializeMcp(g.url + route, headers);
       const rpc = async (method: string, params?: unknown) => {
         const response = await authenticatedFetch(`${g.url}${route}`, { method: 'POST', headers,
           body: JSON.stringify({ jsonrpc: '2.0', id: method, method, params }) });
@@ -774,8 +775,9 @@ networkTest('loopback startup accepts authenticated real tools with local or abs
       expect(JSON.parse(called.result.content[0].text).content[0].text).toBe('authenticated-echo');
     }
   }
+  const sid = await initializeMcp(g.url + '/api/mcp', auth);
   for (const route of ['/api/mcp', '/api/mcp/sse']) {
-    const stream = await authenticatedFetch(`${g.url}${route}`, { headers: { ...auth, Origin: 'http://localhost:1234' } });
+    const stream = await authenticatedFetch(`${g.url}${route}`, { headers: { ...auth, 'Mcp-Session-Id': sid, Origin: 'http://localhost:1234' } });
     expect(stream.ok).toBe(true);
     await stream.body?.cancel();
   }
