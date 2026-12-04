@@ -450,7 +450,7 @@ networkTest('console snippets match the official install output for the three ho
   });
   expect(visibility.ok).toBe(true);
   const state: any = await (await authenticatedFetch(`${url}/api/v1/state`)).json();
-  const snippet = (id: string) => state.data.hosts.find((host: any) => host.id === id).configSnippet as string;
+  const snippet = (id: string) => (state.data.hosts.find((host: any) => host.id === id).configSnippet as string).replaceAll('\\\\', '/');
   for (const id of ['claude', 'antigravity', 'opencode', 'codex']) expect(snippet(id).includes(auth.Authorization)).toBe(true);
   expect(snippet('claude')).toContain('agent-toolbox install --host claude');
   expect(snippet('claude')).toContain('bin/stdio-proxy.mjs');

@@ -1,4 +1,5 @@
 import { initializeMcp, testMcpClient } from './helpers/mcpClient';
+import { waitForGatewayState } from './helpers/waitForGatewayState';
 import crypto from 'node:crypto';
 import { afterEach, expect, test } from 'bun:test';
 import { spawn, type ChildProcess } from 'node:child_process';
@@ -60,7 +61,7 @@ async function gateway(extraEnv: Record<string, string> = {}) {
   const sessions = new Map<string, Promise<string>>();
   async function start() {
     sessions.clear();
-    const child = spawn('node', ['--import', 'tsx/esm', 'server.ts', '--production'], { env: { ...process.env, PORT: String(number), TOOLBOX_MCP_TOKEN: token, TOOLBOX_DATA_FILE: dataFile, TOOLBOX_LOCK_FILE: lockFile, TOOLBOX_DEMO_DATA: 'off', ...extraEnv }, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn('node', ['--import', 'tsx/esm', 'server.ts', '--production'], { env: { ...process.env, PORT: String(number), TOOLBOX_HOME: dir, TOOLBOX_MCP_TOKEN: token, TOOLBOX_DATA_FILE: dataFile, TOOLBOX_LOCK_FILE: lockFile, TOOLBOX_DEMO_DATA: 'off', ...extraEnv }, stdio: ['ignore', 'pipe', 'pipe'] });
     children.push(child);
     child.stdout?.on('data', b => { logs += String(b); });
     child.stderr?.on('data', b => { logs += String(b); });
@@ -73,7 +74,8 @@ async function gateway(extraEnv: Record<string, string> = {}) {
   }
   const child = await start();
   const rpc = testMcpClient(url, auth, sessions);
-  return { dir, child, start, url, rpc, logs: () => logs };
+  return { dir, child, start, url, rpc, logs: () => logs,
+    waitForState: (matches: Parameters<typeof waitForGatewayState>[1]) => waitForGatewayState(dataFile, matches) };
 }
 
 const crcTable = Uint32Array.from({ length: 256 }, (_, value) => {
@@ -517,6 +519,7 @@ networkTest('/api/mcp quarantines a real downstream after its schema changes', a
     params: { name: 'fixture__echo', arguments: { text: 'must-not-forward' } },
   }, 'Codex CLI', '/api/mcp')).text);
   expect(call.error.code).toBe(-32001);
+  await g.waitForState(state => state.servers.some((server: any) => server.id === 'fixture' && server.state === 'quarantined'));
   await stop(g.child);
   await g.start();
   const afterRestart = JSON.parse((await g.rpc({
@@ -585,6 +588,7 @@ networkTest('HTTP forwards real downstream, persists tools and audit across rest
   const dead = JSON.parse((await g.rpc({ ...call, id: 'dead' })).text);
   expect(dead.id).toBe('dead');
   expect(dead.error.code).toBe(-32006);
+  await g.waitForState(state => state.auditLogs.some((event: any) => event.requestPayload.id === 'dead'));
   await stop(g.child);
   await g.start();
   const relist = JSON.parse((await g.rpc({ jsonrpc: '2.0', id: 9, method: 'tools/list' })).text);
@@ -725,6 +729,8 @@ networkTest('imports Markdown via console API and searches the same real article
     expect(await search(query)).toMatchObject({ docs: [], memories: [], routing: [] });
     expect((await post('/api/v1/kb/search', { query })).data).toMatchObject({ docs: [], memories: [], routing: [] });
   }
+  await g.waitForState(state => state.docs.some((item: any) => item.id === doc.id) &&
+    state.auditLogs.some((item: any) => item.requestPayload.id === marker));
   await stop(g.child);
   await g.start();
   const state: any = await (await authenticatedFetch(`${g.url}/api/v1/state`)).json();
@@ -876,7 +882,7 @@ networkTest('later service with a colliding normalized prefix is isolated', asyn
     }),
   });
   expect(seed.ok).toBe(true);
-  await delay(400);
+  await g.waitForState(state => state.servers.some((server: any) => server.id === 'seed-prefix'));
   await stop(g.child);
   const statePath = path.join(g.dir, 'state.json');
   const persisted = JSON.parse(fs.readFileSync(statePath, 'utf8'));
@@ -1760,7 +1766,8 @@ networkTest('resources/read forwards to the listed incumbent through both MCP HT
     method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ enabled: true }),
   });
   expect(enabled.ok).toBe(true);
-  await delay(100);
+  await g.waitForState(state => state.servers.some((server: any) => server.id === 'alpha' && server.enabled)
+    && state.servers.some((server: any) => server.id === 'beta' && server.resources.length > 0));
   await stop(g.child);
   const persisted = JSON.parse(fs.readFileSync(path.join(g.dir, 'state.json'), 'utf8'));
   persisted.servers.find((server: any) => server.id === 'alpha').state = 'quarantined';
@@ -1900,6 +1907,7 @@ networkTest('completion routing follows the next listed template owner after qua
   const rpc = async (method: string, params?: unknown) => JSON.parse((await g.rpc({ jsonrpc: '2.0', id: method, method, ...(params === undefined ? {} : { params }) })).text);
   const before = await rpc('completion/complete', { ref: { type: 'ref/resource', uri: 'fixture://tmpl/{id}' }, argument: { name: 'id', value: 'x' } });
   expect(before.result.completion.values[0].startsWith('alpha:')).toBe(true);
+  await g.waitForState(state => ['alpha', 'beta'].every(id => state.servers.some((server: any) => server.id === id && server.resourceTemplates.length > 0)));
   await stop(g.child);
   const persisted = JSON.parse(fs.readFileSync(path.join(g.dir, 'state.json'), 'utf8'));
   persisted.servers.find((server: any) => server.id === 'alpha').state = 'quarantined';
@@ -2000,7 +2008,8 @@ networkTest('resource templates list and route reads through both MCP HTTP route
     method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ enabled: true }),
   });
   expect(enabled.ok).toBe(true);
-  await delay(100);
+  await g.waitForState(state => state.servers.some((server: any) => server.id === 'alpha' && server.enabled)
+    && state.servers.some((server: any) => server.id === 'beta' && server.resourceTemplates.length > 0));
   await stop(g.child);
   const persisted = JSON.parse(fs.readFileSync(path.join(g.dir, 'state.json'), 'utf8'));
   persisted.servers.find((server: any) => server.id === 'alpha').state = 'quarantined';
