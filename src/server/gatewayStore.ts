@@ -9,6 +9,7 @@ import crypto from 'crypto';
 import path from 'node:path';
 import { RpcError } from './rpcError';
 import { DownstreamMcp } from './downstreamMcp';
+import type { HealthEvent } from './downstreamHealth';
 import { assertStdioServerAllowed, stdioCommandError } from './stdioCommandPolicy';
 import { ToolboxLockFile, serverFingerprint, toolFingerprint, unifiedDiff } from './integrity';
 import { metaTools } from './metaTools';
@@ -598,7 +599,9 @@ export class GatewayStore {
     void this.refreshMcpTools(server.id).catch(error => console.error(`[mcp] ${server.id} list_changed: ${String(error)}`));
   }, server => this.resolveServerSecrets(server).ok
     ? { ...server, env: this.resolveServerSecrets(server).env, headers: this.resolveServerSecrets(server).headers }
-    : (() => { throw new RpcError(-32004, `Required vault secret missing for ${server.id}`); })());
+    : (() => { throw new RpcError(-32004, `Required vault secret missing for ${server.id}`); })(),
+  (server, event) => this.recordDownstreamHealth(server, event));
+  private readonly stopHttpHealth = downstreamPool.addHealthListener((server, event) => this.recordDownstreamHealth(server, event));
 
   private hosts: HostProfile[] = [
     {
@@ -1976,10 +1979,14 @@ export class GatewayStore {
   public getSnapshot(): GatewayStateSnapshot {
     this.refreshHostConfigSnippets();
     const hosts = this.hosts.filter(host => this.isOriginVisible(host.origin));
-    const servers = this.servers.filter(server => this.isOriginVisible(server.origin) && (server.origin !== 'fixture' || this.visibility.showFixtures)).map(server => ({
-      ...server,
-      tools: server.tools.map(tool => ({ ...tool, origin: tool.origin || server.origin })),
-    }));
+    const servers = this.servers.filter(server => this.isOriginVisible(server.origin) && (server.origin !== 'fixture' || this.visibility.showFixtures)).map(server => {
+      const health = server.protocol === 'stdio' ? this.downstream.health(server.id) : downstreamPool.health(server.id);
+      return {
+        ...server,
+        ...(health ? { health } : {}),
+        tools: server.tools.map(tool => ({ ...tool, origin: tool.origin || server.origin })),
+      };
+    });
     const skills = this.skills.filter(skill => this.isOriginVisible(skill.origin));
     const quarantines = this.quarantines.filter(record => this.isOriginVisible(record.origin));
     const docs = this.docs.filter(doc => this.isOriginVisible(doc.origin));
@@ -3629,6 +3636,45 @@ export class GatewayStore {
   }
 
   public async closeMcpConnections() { await this.downstream.close(); }
+
+  /** On-demand stdio health probe (MCP ping with bounded timeout); restarts/circuit state follow from the result. */
+  public async checkDownstreamHealth(serverId: string) {
+    const server = this.servers.find(item => item.id === serverId);
+    if (!server) return { ok: false, error: 'Unknown server' };
+    if (server.protocol !== 'stdio') return { ok: false, error: 'Use syncRealServer for HTTP downstreams', health: downstreamPool.health(serverId) };
+    return this.downstream.healthCheck(server);
+  }
+
+  /**
+   * Restart/circuit transitions become gateway audit entries and real service status.
+   * Never touches demo data: a failing real service stays offline until it recovers.
+   */
+  private recordDownstreamHealth(source: McpServer, event: HealthEvent) {
+    const server = this.servers.find(item => item.id === source.id);
+    if (!server) return;
+    const failing = event.type === 'failure' || event.type === 'circuit_open';
+    if (failing) {
+      if (server.state !== 'quarantined') server.state = 'offline';
+      server.lastError = this.redactSensitiveText(event.type === 'circuit_open'
+        ? `Circuit open after ${event.health.consecutiveFailures} consecutive failures: ${event.error || ''}`
+        : event.error || 'Downstream failure').slice(0, 260);
+    } else if (event.type === 'recovered') {
+      if (server.state !== 'quarantined') server.state = 'ok';
+      server.lastError = undefined;
+    }
+    const audit: AuditRpcEvent = {
+      origin: server.origin || 'real',
+      id: crypto.randomUUID(), timestamp: nowTimeStr(), host: 'gateway',
+      method: `downstream/${event.type}`,
+      outcome: failing ? 'blocked' : 'ok', latencyMs: event.delayMs ?? 0,
+      requestPayload: { serverId: server.id, event: event.type, ...(event.attempt === undefined ? {} : { attempt: event.attempt }) },
+      responsePayload: JSON.parse(this.redactSensitiveText(JSON.stringify({ health: event.health, ...(event.error ? { error: event.error } : {}) }))),
+    };
+    this.auditLogs.unshift(audit);
+    this.auditLogs.length = Math.min(this.auditLogs.length, 60);
+    this.emitEvent('server.health', { serverId: server.id, type: event.type, health: event.health });
+    this.scheduleSave();
+  }
 
   public getMcpTool(name: string, hostName: string) {
     const meta = metaTools.find(t => t.name === name);

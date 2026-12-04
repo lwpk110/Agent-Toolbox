@@ -3,8 +3,10 @@ import type { DownstreamProgress, ProgressFactory } from './mcpProgress';
 import { validatedCapabilities } from './capabilityMetadata';
 import { guardedFetch } from './outboundUrlGuard';
 import { spawn, type ChildProcessWithoutNullStreams } from 'child_process';
-import fs from 'node:fs';
+import { collectDescendantPids, collectPidsByTreeToken, createStdioTreeToken, killProcessTree, signalPids } from './processTree';
+import { CircuitBreaker, resilienceOptionsFromEnv, type HealthEvent, type ResilienceOptions } from './downstreamHealth';
 import type {
+  DownstreamHealth,
   McpPrompt,
   McpResource,
   McpResourceTemplate,
@@ -19,6 +21,8 @@ export interface DownstreamDiscoveredTool {
   inputSchema: Record<string, unknown>;
   annotations?: McpToolAnnotations;
 }
+
+export type DownstreamHealthListener = (server: McpServer, event: HealthEvent) => void;
 
 export interface DownstreamDiscoverResult {
   tools: DownstreamDiscoveredTool[];
@@ -49,66 +53,6 @@ interface PendingRequest {
   timer: NodeJS.Timeout;
   progress?: DownstreamProgress;
 }
-
-
-function childrenOf(ppid: number): number[] {
-  try {
-    const raw = fs.readFileSync(`/proc/${ppid}/task/${ppid}/children`, 'utf8').trim();
-    if (raw) return raw.split(/\s+/).map(Number).filter(Boolean);
-  } catch { /* fall through to a status scan */ }
-  const kids: number[] = [];
-  try {
-    for (const entry of fs.readdirSync('/proc')) {
-      if (!/^\d+$/.test(entry)) continue;
-      try {
-        const status = fs.readFileSync(`/proc/${entry}/status`, 'utf8');
-        const match = status.match(/^PPid:\s+(\d+)/m);
-        if (match && Number(match[1]) === ppid) kids.push(Number(entry));
-      } catch { /* process exited mid-scan */ }
-    }
-  } catch { /* /proc is unavailable */ }
-  return kids;
-}
-
-function collectDescendantPids(root: number): number[] {
-  const found = new Set<number>();
-  const visit = (pid: number) => {
-    if (!pid || found.has(pid)) return;
-    found.add(pid);
-    for (const child of childrenOf(pid)) visit(child);
-  };
-  visit(root);
-  return [...found];
-}
-
-function signalPids(pids: number[], signal: NodeJS.Signals | number) {
-  for (const pid of pids) {
-    try { process.kill(pid, signal); } catch { /* already exited */ }
-  }
-}
-
-function isPidAlive(pid: number): boolean {
-  try { process.kill(pid, 0); return true; } catch { return false; }
-}
-
-function collectPidsByTreeToken(token: string): number[] {
-  if (!token) return [];
-  const needle = `TOOLBOX_STDIO_TREE=${token}`;
-  const found: number[] = [];
-  try {
-    for (const entry of fs.readdirSync('/proc')) {
-      if (!/^\d+$/.test(entry)) continue;
-      const pid = Number(entry);
-      if (pid === process.pid) continue;
-      try {
-        const env = fs.readFileSync(`/proc/${entry}/environ`, 'latin1');
-        if (env.split('\0').includes(needle)) found.push(pid);
-      } catch { /* no permission or process exited */ }
-    }
-  } catch { /* /proc is unavailable */ }
-  return found;
-}
-
 
 
 class StdioMcpConnection {
@@ -158,7 +102,7 @@ class StdioMcpConnection {
     }
 
     const mergedEnv: Record<string, string> = { ...(process.env.PATH ? { PATH: process.env.PATH } : {}), ...this.env };
-    this.treeToken = `tb-${this.serverId}-${process.pid}-${Date.now()}`;
+    this.treeToken = createStdioTreeToken(this.serverId);
     mergedEnv.TOOLBOX_STDIO_TREE = this.treeToken;
     this.child = spawn(this.command, this.args, {
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -358,36 +302,12 @@ class StdioMcpConnection {
     this.recordDescendants();
     this.stopTreeRecorder();
     this.child = null;
-    this.closing = new Promise((resolve) => {
-      let settled = false;
-      const finish = () => { if (!settled) { settled = true; resolve(); } };
-      if (!pid) { finish(); return; }
-      const tree = [...new Set([...this.knownPids, ...collectDescendantPids(pid)])];
-      if (process.platform !== 'win32') {
-        try { process.kill(-pid, 'SIGTERM'); } catch { /* group may not exist */ }
-        signalPids(tree, 'SIGTERM');
-        try { child?.kill('SIGTERM'); } catch { /* already exiting */ }
-        const timer = setTimeout(() => {
-          try { process.kill(-pid, 'SIGKILL'); } catch { /* the process tree already exited */ }
-          signalPids(tree, 'SIGKILL');
-          try { child?.kill('SIGKILL'); } catch { /* already exiting */ }
-          const deadline = Date.now() + 500;
-          const wait = () => {
-            const leftover = new Set([...tree, ...this.knownPids, ...collectDescendantPids(pid)]);
-            if ([...leftover].every(p => !isPidAlive(p)) || Date.now() >= deadline) finish();
-            else setTimeout(wait, 25);
-          };
-          wait();
-        }, 300);
-        // Do not finish early when the leader exits: bun-spawned grandchildren may
-        // have been reparented or moved into another process group.
-      } else {
-        if (child && child.exitCode === null) {
-          child.once('exit', finish);
-          try { child.kill(); } catch { finish(); }
-        } else finish();
-      }
-    });
+    // Shared teardown: process group + recorded descendants + tree token on POSIX,
+    // `taskkill /T` on Windows. Does not finish early when the leader exits, since
+    // bun-spawned grandchildren may have been reparented.
+    this.closing = pid
+      ? killProcessTree({ pid, child, token: this.treeToken, extraPids: this.knownPids })
+      : Promise.resolve();
     return this.closing;
   }
 }
@@ -557,6 +477,10 @@ class HttpMcpSession {
 export class DownstreamPool {
   private stdioConnections = new Map<string, { key: string; conn: StdioMcpConnection }>();
   private httpSessions = new Map<string, { key: string; conn: HttpMcpSession }>();
+  private httpBreakers = new Map<string, { key: string; breaker: CircuitBreaker }>();
+  private healthListeners = new Set<DownstreamHealthListener>();
+
+  constructor(private readonly options: () => ResilienceOptions = () => resilienceOptionsFromEnv()) {}
 
   public getInstructions(server: McpServer): string | undefined {
     return (server.protocol === 'stdio' ? this.stdioConnections.get(server.id) : this.httpSessions.get(server.id))?.conn.getInstructions();
@@ -584,8 +508,71 @@ export class DownstreamPool {
     return conn;
   }
 
+  private httpSignature(server: McpServer, resolvedHeaders: Record<string, string>) {
+    return JSON.stringify({ url: server.commandOrUrl, headers: resolvedHeaders, allowPrivateNetwork: server.allowPrivateNetwork });
+  }
+
+  /** Subscribe to HTTP downstream health transitions. Returns an unsubscribe function. */
+  public addHealthListener(listener: DownstreamHealthListener): () => void {
+    this.healthListeners.add(listener);
+    return () => { this.healthListeners.delete(listener); };
+  }
+
+  public health(serverId: string): DownstreamHealth | undefined {
+    return this.httpBreakers.get(serverId)?.breaker.snapshot();
+  }
+
+  private httpBreaker(server: McpServer, resolvedHeaders: Record<string, string>): CircuitBreaker {
+    const key = this.httpSignature(server, resolvedHeaders);
+    const existing = this.httpBreakers.get(server.id);
+    if (existing && existing.key === key) return existing.breaker;
+    const breaker = new CircuitBreaker(server.id, this.options, event => {
+      for (const listener of this.healthListeners) {
+        try { listener(server, event); } catch { /* observers must not break routing */ }
+      }
+    });
+    this.httpBreakers.set(server.id, { key, breaker });
+    return breaker;
+  }
+
+  /**
+   * HTTP circuit breaker: transport failures (network, HTTP status, timeout) count toward
+   * the threshold and drop the MCP session so the next attempt re-initializes. An open
+   * circuit fails fast; after the cooldown one half-open initialize+ping probe decides.
+   * JSON-RPC error replies are not failures and are interpreted by the caller.
+   */
+  private async guardHttp<T>(server: McpServer, resolvedHeaders: Record<string, string>, fn: (session: HttpMcpSession) => Promise<T>): Promise<T> {
+    const breaker = this.httpBreaker(server, resolvedHeaders);
+    const message = (error: unknown) => error instanceof Error ? error.message : String(error);
+    if (breaker.admit() === 'probe') {
+      breaker.beginRestart();
+      try {
+        this.httpSessions.delete(server.id);
+        const probe = this.getHttpSession(server, resolvedHeaders);
+        await probe.ensureInitialized();
+        await probe.request('ping', {}, breaker.opts.healthTimeoutMs);
+        breaker.recovered();
+      } catch (error) {
+        this.httpSessions.delete(server.id);
+        breaker.recordFailure(message(error), false);
+        throw breaker.openError(`half-open probe failed: ${message(error)}`);
+      }
+    }
+    try {
+      const result = await fn(this.getHttpSession(server, resolvedHeaders));
+      breaker.recordSuccess();
+      return result;
+    } catch (error) {
+      if (!mcpCancellation.getStore()?.aborted) {
+        this.httpSessions.delete(server.id);
+        breaker.recordFailure(message(error), false);
+      }
+      throw error;
+    }
+  }
+
   private getHttpSession(server: McpServer, resolvedHeaders: Record<string, string>): HttpMcpSession {
-    const signature = JSON.stringify({ url: server.commandOrUrl, headers: resolvedHeaders, allowPrivateNetwork: server.allowPrivateNetwork });
+    const signature = this.httpSignature(server, resolvedHeaders);
     const existing = this.httpSessions.get(server.id);
     if (existing && existing.key === signature) {
       return existing.conn;
@@ -621,9 +608,10 @@ export class DownstreamPool {
       };
     }
 
-    const session = this.getHttpSession(server, resolvedHeaders);
-    const { serverInfo } = await session.ensureInitialized();
-    const toolsRes = await session.request('tools/list', {});
+    const { serverInfo, toolsRes, session } = await this.guardHttp(server, resolvedHeaders, async session => {
+      const { serverInfo } = await session.ensureInitialized();
+      return { serverInfo, toolsRes: await session.request('tools/list', {}), session };
+    });
     if (toolsRes.error) {
       throw new Error(toolsRes.error.message);
     }
@@ -655,9 +643,10 @@ export class DownstreamPool {
       }
       return Math.max(1, Date.now() - start);
     }
-    const session = this.getHttpSession(server, resolvedHeaders);
-    await session.ensureInitialized();
-    const res = await session.request('ping', {}, 8000);
+    const res = await this.guardHttp(server, resolvedHeaders, async session => {
+      await session.ensureInitialized();
+      return session.request('ping', {}, 8000);
+    });
     if (res.error && res.error.code !== -32601) {
       throw new Error(res.error.message);
     }
@@ -682,11 +671,12 @@ export class DownstreamPool {
       const params = { name: remoteToolName, arguments: args, ...(progress ? { _meta: { progressToken: progress.token } } : {}) };
       res = await conn.request('tools/call', params, timeoutMs, progress);
     } else {
-      const session = this.getHttpSession(server, resolvedHeaders);
-      await session.ensureInitialized();
-      const progress = typeof startProgress === 'function' ? startProgress() : startProgress;
-      const params = { name: remoteToolName, arguments: args, ...(progress ? { _meta: { progressToken: progress.token } } : {}) };
-      res = await session.request('tools/call', params, timeoutMs, progress);
+      res = await this.guardHttp(server, resolvedHeaders, async session => {
+        await session.ensureInitialized();
+        const progress = typeof startProgress === 'function' ? startProgress() : startProgress;
+        const params = { name: remoteToolName, arguments: args, ...(progress ? { _meta: { progressToken: progress.token } } : {}) };
+        return session.request('tools/call', params, timeoutMs, progress);
+      });
     }
 
     const latencyMs = Math.max(1, Date.now() - start);
@@ -721,9 +711,10 @@ export class DownstreamPool {
       await conn.ensureInitialized();
       return conn.request('resources/read', { uri }, 30000);
     }
-    const session = this.getHttpSession(server, resolvedHeaders);
-    await session.ensureInitialized();
-    return session.request('resources/read', { uri }, 30000);
+    return this.guardHttp(server, resolvedHeaders, async session => {
+      await session.ensureInitialized();
+      return session.request('resources/read', { uri }, 30000);
+    });
   }
 
   public async getPrompt(
@@ -739,9 +730,10 @@ export class DownstreamPool {
       await conn.ensureInitialized();
       return conn.request('prompts/get', params, 30000);
     }
-    const session = this.getHttpSession(server, resolvedHeaders);
-    await session.ensureInitialized();
-    return session.request('prompts/get', params, 30000);
+    return this.guardHttp(server, resolvedHeaders, async session => {
+      await session.ensureInitialized();
+      return session.request('prompts/get', params, 30000);
+    });
   }
 
   public async complete(
@@ -756,10 +748,12 @@ export class DownstreamPool {
       if (!conn.supportsCompletions()) throw new Error('Completion is not available');
       return conn.request('completion/complete', params, 30000);
     }
-    const session = this.getHttpSession(server, resolvedHeaders);
-    await session.ensureInitialized();
+    const session = await this.guardHttp(server, resolvedHeaders, async session => {
+      await session.ensureInitialized();
+      return session;
+    });
     if (!session.supportsCompletions()) throw new Error('Completion is not available');
-    return session.request('completion/complete', params, 30000);
+    return this.guardHttp(server, resolvedHeaders, session => session.request('completion/complete', params, 30000));
   }
 
   public disconnect(serverId: string): void {
@@ -769,12 +763,14 @@ export class DownstreamPool {
       this.stdioConnections.delete(serverId);
     }
     this.httpSessions.delete(serverId);
+    this.httpBreakers.delete(serverId);
   }
 
   public disconnectAll(): Promise<void> {
     const pending = [...this.stdioConnections.values()].map(entry => entry.conn.closeTree());
     this.stdioConnections.clear();
     this.httpSessions.clear();
+    this.httpBreakers.clear();
     return Promise.all(pending).then(() => undefined);
   }
 }

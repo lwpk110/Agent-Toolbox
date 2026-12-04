@@ -123,6 +123,24 @@ export interface McpServer {
   resources: McpResource[];
   resourceTemplates: McpResourceTemplate[];
   prompts: McpPrompt[];
+  /** Runtime-only downstream health; attached to snapshots, never persisted. */
+  health?: DownstreamHealth;
+}
+
+export type DownstreamCircuitState = 'closed' | 'open' | 'half_open';
+
+export interface DownstreamHealth {
+  circuit: DownstreamCircuitState;
+  consecutiveFailures: number;
+  restartCount: number;
+  restarting: boolean;
+  /** ISO time of the next scheduled restart or half-open probe. */
+  nextRetryAt?: string;
+  lastError?: string;
+  lastFailureAt?: string;
+  lastRecoveredAt?: string;
+  lastCheckedAt?: string;
+  pid?: number;
 }
 
 export type SkillFileCategory = 'entry' | 'script' | 'reference' | 'template' | 'asset' | 'readme';
