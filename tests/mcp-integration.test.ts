@@ -280,7 +280,7 @@ networkTest('stdio command policy rejects dangerous launcher arguments and ignor
 
 networkTest('custom absolute stdio commands need explicit approval and an approved official GitHub MCP binary can start', async () => {
   const g = await gateway();
-  const githubBin = '/home/box/.local/bin/github-mcp-server';
+  const githubBin = process.env.TOOLBOX_TEST_GITHUB_MCP_BINARY || '/home/box/.local/bin/github-mcp-server';
   const denied = await authenticatedFetch(`${g.url}/api/v1/servers`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ name: 'unapproved-bin', protocol: 'stdio', commandOrUrl: githubBin, args: ['stdio'], defaultMode: 'pinned', connectOnStart: false }),
@@ -322,6 +322,7 @@ networkTest('custom absolute stdio commands need explicit approval and an approv
   expect(listed.result.tools.some((tool: any) => String(tool.name).startsWith('official_github_mcp__'))).toBe(true);
 
   const marker = path.join(g.dir, 'legacy-bash-should-not-run');
+  await g.waitForState(state => state.servers.some((server: any) => server.id === 'official-github-mcp'));
   await stop(g.child);
   const persisted = JSON.parse(fs.readFileSync(path.join(g.dir, 'state.json'), 'utf8'));
   persisted.servers.push({
