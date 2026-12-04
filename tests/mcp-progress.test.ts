@@ -1,4 +1,5 @@
 import { testMcpClient } from './helpers/mcpClient';
+import { waitForGatewayState } from './helpers/waitForGatewayState';
 import crypto from 'node:crypto';
 import { afterEach, expect, test } from 'bun:test';
 import { spawn, type ChildProcess } from 'node:child_process';
@@ -161,9 +162,10 @@ networkTest('integer token retains its JSON type and downstream token is never p
   const minted = echoed(messages.at(-1)).receivedToken;
   expect(minted !== 1 && minted !== null).toBe(true);
   const state = JSON.stringify((await (await rest(g, 'state')).json()).data);
-  // SIGTERM flushes the 200ms persistence debounce, matching mcp-integration.
+  const stateFile = path.join(g.dir, 'state.json');
+  await waitForGatewayState(stateFile, saved => saved.auditLogs.some((entry: any) => entry.requestPayload.id === 'integer'));
   await stop(g.child);
-  const disk = fs.readFileSync(path.join(g.dir, 'state.json'), 'utf8');
+  const disk = fs.readFileSync(stateFile, 'utf8');
   expect(state.includes(String(minted))).toBe(false); expect(disk.includes(String(minted))).toBe(false);
   expect(JSON.stringify(progressOf(messages)).includes('progress-private-env-marker')).toBe(false);
   for (const forbidden of ['ghp_sandboxProgressPat12', 'vault-secret-in-progress']) {
