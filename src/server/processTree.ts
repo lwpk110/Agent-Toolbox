@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import type { ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 
 export function isPidAlive(pid: number): boolean {
   try { process.kill(pid, 0); return true; } catch { return false; }
@@ -63,18 +63,58 @@ export function createStdioTreeToken(serverId: string): string {
   return `tb-${serverId}-${process.pid}-${Date.now()}`;
 }
 
+const childRunning = (child?: ChildProcess | null) => Boolean(child && child.exitCode === null && child.signalCode === null);
+
+/**
+ * Windows has no /proc or process groups. `taskkill /T /F` walks the live parent/child
+ * links, so it must run before the direct child is terminated (an orphaned grandchild
+ * can no longer be found through its dead parent).
+ */
+function killWindowsTree(pid: number | null, child: ChildProcess | null | undefined, waitMs: number): Promise<void> {
+  return new Promise(resolve => {
+    // Never taskkill a PID whose owner already exited: it may have been reused.
+    const live = pid !== null && (child ? childRunning(child) : isPidAlive(pid));
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      try { if (childRunning(child)) child?.kill(); } catch { /* already exiting */ }
+      if (!pid) { resolve(); return; }
+      const deadline = Date.now() + waitMs;
+      const wait = () => {
+        if (!isPidAlive(pid) || Date.now() >= deadline) resolve();
+        else setTimeout(wait, 25);
+      };
+      wait();
+    };
+    if (!live) { finish(); return; }
+    try {
+      const killer = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore', shell: false });
+      const timer = setTimeout(finish, 2000);
+      const done = () => { clearTimeout(timer); finish(); };
+      killer.once('exit', done);
+      killer.once('error', done);
+    } catch {
+      finish();
+    }
+  });
+}
+
 export function killProcessTree(opts: {
   pid?: number | null;
   child?: ChildProcess | null;
   token?: string;
   graceMs?: number;
   waitMs?: number;
+  /** PIDs recorded earlier by the caller (e.g. descendants seen while the tree was alive). */
+  extraPids?: Iterable<number>;
 }): Promise<void> {
   const pid = opts.pid ?? opts.child?.pid ?? null;
   const token = opts.token ?? '';
   const graceMs = opts.graceMs ?? 300;
   const waitMs = opts.waitMs ?? 500;
-  const known = new Set<number>();
+  if (process.platform === 'win32') return killWindowsTree(pid, opts.child, waitMs);
+  const known = new Set<number>(opts.extraPids ?? []);
   const record = () => {
     if (pid) {
       known.add(pid);
