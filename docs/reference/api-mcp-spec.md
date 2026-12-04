@@ -235,6 +235,7 @@ sequenceDiagram
 | `-32004` | `ERR_VAULT_SECRET_MISSING` | 工具依赖的 `vault://KEY_NAME` 尚未在本地 Vault 配置 | 前往「GitHub 同步与密钥」补全缺失密钥 |
 | `-32005` | `ERR_TOKEN_BUDGET_EXCEEDED` | 开启 Token 预算中间件且单轮累计 Token 超出阈值 | 卸载闲置 Skill 或调整工具为 `Lazy` 模式 |
 | `-32006` | `ERR_DOWNSTREAM_UNAVAILABLE` | 下游 MCP 进程异常断开且重连次数耗尽 | 加载 `mcp-diagnostics-prober` 诊断下游连接 |
+| `-32007` | `ERR_SECRET_BLOCKED` | `redact` 开启时，`tools/call` 参数或（拒绝模式下）工具返回含密钥形态 / Vault 明文 | 从参数中移除密钥后重试。返回拒绝时不要把原文再送回模型 |
 
 ---
 
@@ -247,7 +248,7 @@ sequenceDiagram
 | **全局状态** | `GET /api/v1/state` | 无 | 拉取总览指标、宿主列表、中间件、服务、Skill、知识库健康、Vault 掩码清单及同步状态 |
 | **实时事件** | `GET /api/v1/events` | `Accept: text/event-stream` | 推送 `quarantine.detected`、`skill.changed`、`hitl.pending`、`vault.updated`、`sync.completed` |
 | **宿主权限** | `PATCH /api/v1/hosts/:id/scope` | `{ "scope": "full" \| "audit" \| "min" }` | 更新宿主权限作用域并即时作用于对应会话 |
-| **中间件** | `PATCH /api/v1/middleware/:id` | `{ "enabled": boolean }` | 启停 5 级安全中间件之一 |
+| **中间件** | `PATCH /api/v1/middleware/:id` | `{ "enabled"?: boolean, "config"?: { "maxTokensPerTurn"?: number, "secretResponseMode"?: "redact" \| "reject" } }` | 启停中间件。`redact.config.secretResponseMode` 默认 `redact`；`reject` 时下游返回含密钥则整次失败（`-32007`）。关闭 `redact` 后参数拦截与返回处置一并停用 |
 | **MCP 服务** | `POST /api/v1/servers` | `{ name, protocol, commandOrUrl, defaultMode, secretRef? }` | 新增外部 MCP Server，拉取初始工具表并写入 Lockfile |
 | **工具策略** | `PATCH /api/v1/tools/:toolName` | `{ "mode"?: "pinned"\|"lazy", "hitl"?: boolean }` | 切换工具常驻/懒加载或 HITL 审批锁，重算 Token 节省率 |
 | **隔离处置** | `POST /api/v1/quarantine/:serverId/resolve` | `{ "action": "rollback" \| "trust" }` | 回滚至已签名基准版本，或重新签名更新 `toolbox.lock.json` |

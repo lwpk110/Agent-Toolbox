@@ -35,6 +35,9 @@ function invalidReason(kind: CapabilityKind, item: unknown): string | undefined 
     if (!object(item.inputSchema) || item.inputSchema.type !== 'object') return 'invalid inputSchema';
     if (item.inputSchema.properties !== undefined && !object(item.inputSchema.properties)) return 'invalid inputSchema properties';
     if (item.inputSchema.required !== undefined && (!Array.isArray(item.inputSchema.required) || item.inputSchema.required.some(key => typeof key !== 'string'))) return 'invalid inputSchema required';
+    if (!optionalString(item.title)) return 'invalid title';
+    if (item.outputSchema !== undefined && !object(item.outputSchema)) return 'invalid outputSchema';
+    if (item.execution !== undefined && !object(item.execution)) return 'invalid execution';
     if (item.annotations !== undefined) {
       if (!object(item.annotations)) return 'invalid annotations';
       for (const key of ['readOnlyHint', 'destructiveHint', 'idempotentHint', 'openWorldHint']) {
@@ -48,6 +51,31 @@ function invalidReason(kind: CapabilityKind, item: unknown): string | undefined 
       || !optionalString(arg.description) || (arg.required !== undefined && typeof arg.required !== 'boolean'))) return 'invalid arguments';
   }
   try { JSON.stringify(item); } catch { return 'not serializable'; }
+}
+
+export interface SignedToolMetadata {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+  title?: string;
+  annotations?: Record<string, unknown>;
+  outputSchema?: Record<string, unknown>;
+  execution?: Record<string, unknown>;
+}
+
+// Fields that are absent or undefined stay off the payload so older three-field fingerprints remain stable.
+export function signedToolMetadata(tool: object): SignedToolMetadata {
+  const record = tool as Record<string, unknown>;
+  const metadata: SignedToolMetadata = {
+    name: typeof record.name === 'string' ? record.name : '',
+    description: typeof record.description === 'string' ? record.description : '',
+    inputSchema: object(record.inputSchema) ? record.inputSchema : {},
+  };
+  if (typeof record.title === 'string') metadata.title = record.title;
+  if (object(record.annotations)) metadata.annotations = record.annotations;
+  if (object(record.outputSchema)) metadata.outputSchema = record.outputSchema;
+  if (object(record.execution)) metadata.execution = record.execution;
+  return metadata;
 }
 
 export function validatedCapabilities<T>(serviceId: string, kind: CapabilityKind, items: T[] | undefined): T[] {

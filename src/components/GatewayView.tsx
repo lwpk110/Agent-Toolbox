@@ -455,7 +455,7 @@ export function GatewayView({
               <b>建议：</b>点「回滚到安全版本」，继续使用上次确认过的版本。除非你确定这是服务作者的正常更新，否则不要点「信任」。
             </p>
           </div>
-          <ProtoMore label="查看 Description 与 InputSchema 篡改 Diff">
+          <ProtoMore label="查看已签名字段篡改 Diff">
             <pre className="code">
               <span className="c">--- 已确认版本  {firstQuarantine.expectedHash}</span>
               {'\n'}
@@ -478,6 +478,7 @@ export function GatewayView({
                   </span>
                 </>
               )}
+              {firstQuarantine.signedDiff ? `\n${firstQuarantine.signedDiff}` : null}
             </pre>
           </ProtoMore>
           <div className="box-f">

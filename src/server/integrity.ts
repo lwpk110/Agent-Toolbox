@@ -1,11 +1,16 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { signedToolMetadata } from './capabilityMetadata';
 
 export interface FingerprintedTool {
   name: string;
+  title?: string;
   description?: string;
   inputSchema?: Record<string, unknown>;
+  outputSchema?: Record<string, unknown>;
+  annotations?: Record<string, unknown>;
+  execution?: Record<string, unknown>;
 }
 
 export interface ServerLockEntry {
@@ -36,7 +41,11 @@ function sha256(value: string): string {
 }
 
 export function toolFingerprint(tool: FingerprintedTool): string {
-  return sha256(canonicalJson({ name: tool.name, description: tool.description ?? '', inputSchema: tool.inputSchema ?? {} }));
+  return sha256(canonicalJson(signedToolMetadata(tool)));
+}
+
+export function signedToolText(tool: object): string {
+  return JSON.stringify(ordered(signedToolMetadata(tool)), null, 2);
 }
 
 export function serverFingerprint(tools: FingerprintedTool[]): string {
