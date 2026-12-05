@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "identifier": "com.agenttoolbox.desktop",
   "build": {
-    "beforeBuildCommand": "bun run build",
+    "beforeBuildCommand": "node scripts/desktop-build-web.mjs",
     "frontendDist": "../dist"
   },
   "app": {
@@ -17,7 +17,9 @@
   "bundle": {
     "active": true,
     "targets": [
-      "appimage"
+      "appimage",
+      "msi",
+      "nsis"
     ],
     "externalBin": [
       "binaries/agent-toolbox-gateway"
