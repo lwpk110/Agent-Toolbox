@@ -532,7 +532,7 @@ test('generated remote credential persists privately outside state and lock file
   const first = runCli(args, env);
   expect(first.status).toBe(0);
   const tokenFile = path.join(home, 'mcp-token');
-  expect(fs.statSync(tokenFile).mode & 0o777).toBe(0o600);
+  if (process.platform !== 'win32') expect(fs.statSync(tokenFile).mode & 0o777).toBe(0o600);
   const secret = fs.readFileSync(tokenFile, 'utf8');
   expect(secret.length >= 32).toBe(true);
   expect(first.stdout.includes(secret)).toBe(false);
