@@ -1,52 +1,90 @@
-# Agent-Toolbox
+# Agent-Toolbox：跨 Agent 本地 MCP 网关
 
-Agent-Toolbox 是面向 Antigravity、Claude Code、Codex CLI 和 OpenCode 的 MCP 网关控制台。当前仓库提供可在本地运行的 Web 控制台和内存网关，可体验服务与工具管理、Skill 目录包、知识检索、Vault、同步演示和 JSON-RPC 沙箱。
+面向多 AI Agent 宿主的跨 Agent 统一本地 MCP 网关：一次接入、多宿主复用、省 Token、防投毒、防泄密，并支持双层 Skill 按需热挂载。网关连接真实 MCP 下游，提供本机控制台、CLI 与 stdio / Streamable HTTP 接入。
 
-## 本地启动
+## 为什么使用 Agent-Toolbox
 
-在仓库根目录运行，使用 Node.js 22.12+（或 24 LTS）和 Bun。Bun 根据仓库中的 `bun.lock` 安装依赖。
+- **Local-First 单守护进程**：四个宿主共享一个本机网关和下游连接池，减少重复子进程及本地状态并发写入。
+- **统一宿主入口**：内置 Antigravity、Claude Code、Codex CLI、OpenCode 配置适配器，也可使用通用 stdio 或 Streamable HTTP；Claude 适配器还支持 SSE。
+- **按需发现**：Pinned 工具常驻暴露，Lazy 工具通过 `toolbox__discover_capabilities`、`toolbox__inspect_schema`、`toolbox__call_tool` 工作流发现和调用，控制工具列表上下文规模。
+- **安全链路**：工具 Schema SHA-256 指纹校验与 Quarantine；高风险工具可 HITL 审批；Local Vault 使用 AES-256-GCM 保存密钥；统一入口调用前检查密钥泄露，返回可脱敏或拒绝；下游 URL 执行 SSRF 防护，stdio 命令受白名单约束。
+- **真实路径优先**：按 [ADR-008](./docs/adr/008-real-path-acceptance.md) 区分真实下游和演示数据，演示数据默认不进入日常视图。
+- **可选的个人云端延展**：本地网关是当前核心定位；VPS、Cloudflare、GitHub 或 GCP 等自托管方案属于后续可选演进，见 [ADR-017](./docs/adr/017-personal-cloud-deployment.md)。
+
+## 架构总览
+
+```mermaid
+flowchart LR
+  Hosts["AI Agent 宿主<br/>Antigravity / Claude Code / Codex CLI / OpenCode"]
+  Adapter["接入适配<br/>stdio-proxy / Streamable HTTP / SSE"]
+  Gateway["本机 Express 网关<br/>MCP 会话 / 路由 / 安全检查"]
+  Pool["真实下游 MCP 连接池<br/>stdio / HTTP"]
+  Console["Web 控制台<br/>同源会话鉴权"]
+  State["本地状态与 Vault<br/>JSON 持久化 / AES-256-GCM"]
+  Hosts --> Adapter --> Gateway --> Pool
+  Console <--> Gateway
+  Gateway <--> State
+```
+
+实现状态和模块职责见[系统架构](./docs/architecture/architecture.md)与[当前实现](./docs/guides/current-implementation.md)。
+
+## 已落地能力
+
+- 四宿主 CLI 安装、卸载；Codex 支持平台与 WSL 目标选项。统一 MCP 入口提供由服务端签发的会话 ID、容量和空闲超时管理、DELETE 清理、CORS 控制及工具列表变更通知。
+- 真实下游 stdio / HTTP 连接管理、工具发现与调用转发；包括健康探测、指数退避恢复和熔断。Resources、Resource Templates、Prompts、Completion、Progress 与取消等已有转发实现，具体能力受下游支持情况约束。
+- Registry 搜索与安装预览/确认、Codex MCP 配置导入、手动登记助手；Schema 锁覆盖工具标题、注解、输出 Schema 和执行元数据。
+- 工具隔离、HITL 审批、Vault 凭证解析、调用前密钥拦截及返回脱敏/拒绝模式；GitHub Contents API 同步使用专用分支。
+- 控制台一次性登录链接与同源会话 Cookie；本机 Tauri v2 Phase 1 桌面壳已提供 Linux AppImage 构建路径。
+- 双层 Skill 包可按宿主挂载，按需读取文件；知识库文档与跨宿主记忆可用，但搜索目前为词法检索，不是向量语义检索。
+
+控制台仍含隔离的演示/夹具数据与沙箱；真实链路状态以“当前实现”文档为准。关闭演示数据后再用于日常工作。
+
+## 5 分钟快速上手
+
+需要 Node.js 22.12+ 或 24 LTS、Bun。克隆仓库后，在根目录安装并启动：
 
 ```sh
 bun install --frozen-lockfile
 bun run dev
 ```
 
-| 入口 | 地址 |
-| --- | --- |
-| Web 控制台 | 运行 `agent-toolbox console` 获取一次性登录链接（`--open` 自动打开浏览器）；同源会话自动鉴权 |
-| 交互原型 | [http://localhost:3000/prototype/](http://localhost:3000/prototype/) |
-| 健康检查 | [http://localhost:3000/health](http://localhost:3000/health) |
+另开终端运行 `bun run cli -- console --open`，使用一次性登录链接进入控制台。随后可将网关安装到任一宿主：
 
-依赖已安装时，也可用 `npm run dev` 启动。默认启动无需 API 密钥。可用进程环境变量 `PORT` 更改端口，Vault 的可选变量见 [.env.example](./.env.example)。
+```sh
+bun run cli -- install --host antigravity
+bun run cli -- install --host claude
+bun run cli -- install --host codex
+bun run cli -- install --host opencode
+```
 
-## 项目结构
+卸载时将 `install` 换为 `uninstall` 并保留 `--host`。一般 stdio 客户端可运行 `bun src/cli/serve-stdio.ts`，也支持 `agent-toolbox serve --stdio`。跨平台安装和 HTTP 配置见[快速上手与日常实践](./docs/guides/getting-started.md)及[stdio 入口说明](./docs/guides/stdio-mcp-entry.md)。
 
-| 路径 | 内容 |
-| --- | --- |
-| [server.ts](./server.ts) | Express 入口，提供控制台 API、SSE、MCP 演示端点、文档和原型预览。开发时挂载 Vite 中间件。 |
-| [src/main.tsx](./src/main.tsx)、[src/App.tsx](./src/App.tsx) | React 入口、全局导航、状态加载与事件订阅。 |
-| [src/components/](./src/components/) | 六个控制台页面、共享组件、Markdown 和 Mermaid 渲染。 |
-| [src/lib/api.ts](./src/lib/api.ts)、[src/types/](./src/types/) | 前端 API 客户端和前后端共用的 TypeScript 类型。 |
-| [src/server/gatewayStore.ts](./src/server/gatewayStore.ts) | 网关内存状态、演示数据和业务逻辑。 |
-| [docs/](./docs/) | 当前实现、产品需求、架构、协议、安全设计和实施计划。 |
-| [prototype/](./prototype/) | 静态交互原型、线框、主题预览和设计交接。原预览地址 `/protype/` 仍可访问。 |
-| [skills/](./skills/) | 可从工作区导入的 Skill 目录包，每个包以 `SKILL.md` 为入口。 |
+## 路线图
 
-## 构建与检查
+- **近期缺口**：远程 MCP OAuth 授权与刷新（[#6](https://github.com/lwpk110/Agent-Toolbox/issues/6)、[#74](https://github.com/lwpk110/Agent-Toolbox/issues/74)）；项目 Profiles（[#9](https://github.com/lwpk110/Agent-Toolbox/issues/9)）；调用频率、并发和返回大小限制，以及按 annotations 策略、自定义拦截器、审计导出（[#32](https://github.com/lwpk110/Agent-Toolbox/issues/32)、[#46](https://github.com/lwpk110/Agent-Toolbox/issues/46)、[#30](https://github.com/lwpk110/Agent-Toolbox/issues/30)、[#14](https://github.com/lwpk110/Agent-Toolbox/issues/14)）；Claude Desktop、Cursor、Windsurf 等宿主一键接入（[#13](https://github.com/lwpk110/Agent-Toolbox/issues/13)）。
+- **中期演进**：Elicitation（[#20](https://github.com/lwpk110/Agent-Toolbox/issues/20)、[#75](https://github.com/lwpk110/Agent-Toolbox/issues/75)）、Sampling（[#21](https://github.com/lwpk110/Agent-Toolbox/issues/21)）、Tasks（[#24](https://github.com/lwpk110/Agent-Toolbox/issues/24)）、Roots / Logging / Subscription 转发（[#67](https://github.com/lwpk110/Agent-Toolbox/issues/67)、[#68](https://github.com/lwpk110/Agent-Toolbox/issues/68)、[#70](https://github.com/lwpk110/Agent-Toolbox/issues/70)）、`outputSchema` 校验（[#55](https://github.com/lwpk110/Agent-Toolbox/issues/55)）、JSON Schema 2020-12（[#52](https://github.com/lwpk110/Agent-Toolbox/issues/52)）、官方 Skills / Apps / Events / Server Cards 扩展（[#42](https://github.com/lwpk110/Agent-Toolbox/issues/42)、[#44](https://github.com/lwpk110/Agent-Toolbox/issues/44)、[#63](https://github.com/lwpk110/Agent-Toolbox/issues/63)、[#51](https://github.com/lwpk110/Agent-Toolbox/issues/51)、[#37](https://github.com/lwpk110/Agent-Toolbox/issues/37)）、下游容器隔离（[#10](https://github.com/lwpk110/Agent-Toolbox/issues/10)）。本地向量引擎与 Rust/Tauri 多端桌面按 [ADR-009](./docs/adr/009-lexical-search-first.md) 和 [ADR-013](./docs/adr/013-multi-platform-desktop-tauri.md) 分阶段推进。
+- **个人云端自托管**：以 VPS、Cloudflare、GitHub、GCP 等为潜在部署组件，路线和边界见 [个人云端 ADR](./docs/adr/017-personal-cloud-deployment.md) 与[产品路线图](./docs/product/roadmap.md)。
+
+## 构建、检查与桌面
 
 ```sh
 bun run lint
 bun run build
+bun test
 bun run start
 ```
 
-`lint` 运行 TypeScript 类型检查，`build` 构建 `dist/` 并再次检查类型。停止开发服务后，可通过 `start` 在同一端口验证 Express 提供的生产构建。这些脚本也支持 `npm run`。运行目录需要保留 `docs/`、`skills/` 和 `prototype/`，分别供文档浏览、Skill 导入和原型预览使用。
+Linux x86_64 Phase 1 使用 Tauri v2 和 AppImage：需 Rust 1.92+、Bun、Tauri CLI、WebKitGTK/AppIndicator 等系统依赖，运行 `bun run desktop:build:linux`。Windows/macOS 有对应构建说明，但发布、签名和公证尚不属于 Phase 1。详见下方桌面章节及[实施计划](./docs/product/implementation_plan.md)。
 
-## 桌面（Phase 1）
+## 文档导航
 
-桌面版使用 Tauri v2 托管现有 TS 网关生产 Sidecar。它与浏览器共享同一 HTTP 网关和数据目录；浏览器控制台仍可通过 `agent-toolbox console` 获取登录链接。关窗会隐藏到系统托盘，托盘菜单可重新显示窗口或显式退出并停止本壳启动的网关。若已有同一 `TOOLBOX_HOME` 的健康网关，桌面壳会连接该网关，退出桌面壳不会停止它。开机自启在 Phase 1 默认关闭。
+- [快速上手与日常实践](./docs/guides/getting-started.md) · [当前实现](./docs/guides/current-implementation.md) · [stdio MCP 入口](./docs/guides/stdio-mcp-entry.md)
+- [产品路线图](./docs/product/roadmap.md) · [工程文档索引](./docs/README.md) · [ADR 决策索引](./docs/adr/README.md)
+- [系统架构](./docs/architecture/architecture.md) · [领域模型](./docs/architecture/domain-model.md) · [产品需求](./docs/product/prd.md)
 
-Linux x86_64 需要 rustc 1.92 或更高版本、Bun、Tauri CLI，以及 WebKitGTK/AppIndicator 构建依赖。Debian 自带的 rustc 1.85 不够，请用 rustup 安装更新的工具链。Debian/Ubuntu 可安装 `build-essential curl wget file libssl-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libfuse2t64`（或 `libfuse2`）。安装 Tauri CLI 后从仓库根目录运行：
+## 桌面端（Phase 1）
+
+桌面端以 Tauri v2 承载现有网关生产 Sidecar，共用 HTTP 网关和数据目录。Linux x86_64 Phase 1 需要 Rust 1.92+、Bun、Tauri CLI、WebKitGTK/AppIndicator 等依赖；Debian/Ubuntu 可安装 `build-essential curl wget file libssl-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libfuse2t64`（或 `libfuse2`），然后运行：
 
 ```sh
 cargo install tauri-cli --version '^2'
@@ -54,17 +92,4 @@ bun install --frozen-lockfile
 bun run desktop:build:linux
 ```
 
-命令构建生产 `dist/`、编译随包提供的 Bun 网关运行时，再生成可直接启动的 `src-tauri/target/release/bundle/appimage/Agent-Toolbox_0.1.0_amd64.AppImage`。若默认的 linuxdeploy/patchelf 无法处理该 Sidecar，脚本会改为先部署 GTK 依赖、再把原始 Sidecar 打进 AppImage。运行该文件即可打开桌面壳；关闭窗口会留在托盘，选择“退出并停止网关”会执行显式退出。端口默认为 3000，可用 `PORT` 配置，桌面启动遇到非 Agent-Toolbox 占用时会改用空闲回环端口。`TOOLBOX_BIND_ADDRESS`、`TOOLBOX_HOME`、`TOOLBOX_DATA_FILE` 等变量继续使用网关现有语义。
-
-首个 GitHub dev pre-release 建议使用标签 `v0.1.0-dev.1`，并设置 `prerelease=true`；资产至少包含 `Agent-Toolbox_0.1.0_amd64.AppImage`。本工作项只构建和验证 Linux 产物，不执行发布。
-
-Windows 构建需 Windows 10/11、Rust MSVC 工具链、Visual Studio C++ Build Tools（含 Windows SDK）、WebView2 Runtime、Bun 与 Tauri CLI。在 Windows 本机准备 `src-tauri/binaries/agent-toolbox-gateway-x86_64-pc-windows-msvc.exe` 后运行 `bun run build` 和 `cargo tauri build --bundles msi`，预期得到 `src-tauri/target/release/bundle/msi/Agent-Toolbox_0.1.0_x64_en-US.msi`（或 `bundle/nsis/*.exe`）。
-
-macOS 构建需 Xcode Command Line Tools、Rust、Bun 與 Tauri CLI；按目标架构准备 `src-tauri/binaries/agent-toolbox-gateway-aarch64-apple-darwin`（Apple Silicon）或 `agent-toolbox-gateway-x86_64-apple-darwin`（Intel），然后运行 `bun run build` 和 `cargo tauri build --bundles dmg`。预期得到 `src-tauri/target/release/bundle/dmg/Agent-Toolbox_0.1.0_aarch64.dmg` 或 `Agent-Toolbox_0.1.0_x64.dmg`，并包含对应 `.app`。签名与公证不属于 Phase 1。
-
-## 文档
-
-- 查看六个模块的实现范围、API 入口和运行数据生命周期。[当前实现](./docs/guides/current-implementation.md)
-- 查阅模块职责、领域对象和业务规则。[功能模块与领域模型](./docs/architecture/domain-model.md) · [领域术语表](./GLOSSARY.md)
-- 按需求、架构、协议和实施计划查阅工程文档。[工程文档中心](./docs/README.md)
-- 查看交互原型、线框与样式交接材料。[原型目录](./prototype/README.md)
+构建目标为 `src-tauri/target/release/bundle/appimage/Agent-Toolbox_0.1.0_amd64.AppImage`。Windows 需 Windows 10/11、Rust MSVC、Visual Studio C++ Build Tools（含 Windows SDK）、WebView2 Runtime、Bun 和 Tauri CLI；准备 `src-tauri/binaries/agent-toolbox-gateway-x86_64-pc-windows-msvc.exe` 后运行 `bun run build` 与 `cargo tauri build --bundles msi`。macOS 需 Xcode Command Line Tools、Rust、Bun 和 Tauri CLI；准备目标架构 Sidecar 后运行 `bun run build` 与 `cargo tauri build --bundles dmg`。签名与公证不属于 Phase 1。

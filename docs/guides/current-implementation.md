@@ -1,62 +1,51 @@
-# 当前实现
+# 当前实现与设计边界
 
-Agent-Toolbox 由一个 Express 进程提供 React 控制台、REST API、服务端事件和文档。应用从仓库根目录运行，初始网关状态由 `src/server/gatewayStore.ts` 中的示例数据生成。
+本文记录 `origin/main` 当前源码中的可运行能力，并将已落地、部分落地和仍属规划的内容分开说明。仓库包含真实网关路径，也包含控制台演示/夹具数据和沙箱；演示状态不代表真实下游执行。
 
-## 模块与实现范围
+## 当前能力
 
-| 模块 | 当前可用 | 目标设计 |
+| 区域 | 已落地行为 | 边界 |
 | --- | --- | --- |
-| 总览 | 查看网关快照，管理宿主配置、权限和中间件，复制接入示例 | 自动启动守护进程及四个宿主的完整联调 |
-| MCP 网关 | 管理服务和工具配置、导入 MCP JSON、切换 Pinned / Lazy、演练隔离和审批。stdio MCP 真实会话、工具发现与转发；默认提供 fixture__echo。沙箱演示保留 | 扩展所有下游、持久化 Schema 锁文件 |
-| Skill 中心 | 创建、导入 `skills/` 下的目录包，编辑运行时副本、挂载或卸载 Skill，通过沙箱读取包内资源 | 为其余 Skill 工具配置真实下游执行器 |
-| 知识库 | 导入 Markdown、管理文档和记忆，按关键词和内置同义词检索文档、记忆与 Skill，查看包含预置数据的统计图 | 使用嵌入模型、向量索引与持久化数据 |
-| 同步与 Vault | 用 AES-256-GCM 加密落盘密钥并展示掩码，生成配置清单，执行推送前检查和同步演示 | 通过 GitHub 实际拉取、推送和恢复 |
-| 沙箱与文档 | 运行预设或自定义 JSON-RPC 演练，查看审计记录和工程文档 | 更多真实宿主联调 |
+| 进程与宿主 | `agent-toolbox install/uninstall` 支持 Antigravity、Claude Code、Codex CLI、OpenCode；Codex 支持 Windows/macOS/Linux 配置目标和 WSL 发行版。守护进程锁由 `TOOLBOX_HOME` 管理。 | 宿主传输能力依适配器而异；非内置宿主没有一键安装器。 |
+| MCP 统一入口 | Streamable HTTP `/api/mcp` 会签发 Session ID，按 owner/host 校验，提供容量和空闲过期、DELETE 清理及 CORS；SSE 兼容入口仍可用。工具变更通过 `notifications/tools/list_changed` 推送。 | 会话与连接状态属于运行态；不是远程多租户托管服务。 |
+| 下游连接 | stdio 与 HTTP MCP 真实连接、连接池、健康探测、指数退避重启及熔断；下游能力变更可刷新工具目录。 | 连接由配置启用，协议能力取决于下游支持和安全策略。 |
+| MCP 协议 | 工具调用、Resources、Resource Templates、Prompts、Completion、Progress 和 Cancellation 有转发路径；服务端治理 `initialize.instructions` 并向宿主提供网关工作流指引。 | Elicitation、Sampling、Tasks、Roots、Logging、Subscription 尚未完整转发。 |
+| 工具安全 | 指纹锁覆盖 `title`、`annotations`、`outputSchema`、`execution`；变化会隔离。统一入口支持 HITL 阻塞审批、Vault 引用注入、调用前密钥拦截和返回 `redact` / `reject` 模式。 | 频率、并发和返回大小限制、通用可配置策略/拦截器仍待实现。 |
+| Registry 与导入 | 官方 MCP Registry 搜索、安装预览/校验/确认；Codex 配置导入；控制台导入助手可解析手动配置。 | 安装受命令白名单、固定版本和支持的包类型限制。 |
+| Skill 与知识 | 双层目录包可按宿主挂载，文件可按需读取，挂载会推送工具列表变化；文档导入与跨宿主记忆可用。 | 知识检索是词法检索；本地向量引擎和语义路由未落地。 |
+| GitOps 与 Vault | Vault 使用 AES-256-GCM 加密落盘；GitHub Contents API 真实同步到专用分支。 | 远程 OAuth 授权/刷新、跨设备密钥恢复流程仍未完整实现。 |
+| 控制台 | `/api/v1` 默认受 MCP Bearer 令牌或同源会话保护；CLI 产生 60 秒一次性登录链接，兑换后设置 HttpOnly、SameSite=Strict Cookie。 | `--allow-unauthenticated` 仅用于受限的本机开发场景。 |
+| 桌面 | Tauri v2 Phase 1 Linux x86_64 AppImage 构建路径；桌面壳托管网关 Sidecar。 | Windows/macOS 有构建准备说明，尚非已验证的发布产物。 |
 
-宿主与工具配置、Skill 编辑、知识库内容、审计记录和加密 Vault 通过原子 JSON 写入持久化，重启后恢复。导入工作区文档或 Skill 会读取磁盘并创建内存副本，控制台中的编辑作用于该副本。
+## CLI 与常用入口
 
-## 代码入口与数据流
+CLI 源码入口为 `src/cli.ts`，包提供的 `agent-toolbox` bin 入口指向 stdio 服务。仓库开发命令包括 `bun run dev`、`bun run cli -- console [--port N] [--open]`、`bun run cli -- install --host antigravity|claude|codex|opencode`、相应 `uninstall`、`import --host codex`、`status` 及 `serve --stdio [--host codex] [--port 3000]`。默认 HTTP 端口 3000，可用 `PORT` 指定。`TOOLBOX_GATEWAY_URL` 可指定 CLI / 桥接使用的网关地址。
 
-| 入口 | 从这里查找 |
+真实 stdio 主机桥接见 [stdio MCP 入口](./stdio-mcp-entry.md)。主要 HTTP 路由包括 `GET /health`、控制台会话 `POST /api/v1/console/session`、Registry `GET /api/v1/registry/search`、导入助手 preview/confirm，以及 MCP `/api/mcp`、`/api/mcp/sse` 和 `/api/mcp/messages`。
+
+## 状态、数据和安全变量
+
+网关默认监听 `127.0.0.1`，可用 `TOOLBOX_BIND_ADDRESS` 配置。`TOOLBOX_HOME` 决定默认 `~/.agent-toolbox` 守护进程状态目录；`TOOLBOX_DATA_FILE` 指定 JSON 状态文件；`TOOLBOX_LOCK_FILE` 可指定 Schema 锁文件。`TOOLBOX_MCP_TOKEN` 可提供 MCP Bearer 凭证。演示与夹具的首次默认值由 `TOOLBOX_DEMO_DATA`、`TOOLBOX_FIXTURE` 控制，之后由持久化可见性设置管理。敏感返回策略字段为 `secretResponseMode`，可为 `redact` 或 `reject`。
+
+演示/夹具种子及 JSON-RPC 沙箱服务于控制台展示和验证；真实 MCP 下游的发现与调用经 `downstreamPool` / `downstreamMcp` 处理。不要将演示数据或沙箱结果描述成真实外部服务执行结果。
+
+## 仍未落地的目标
+
+- 远程 MCP OAuth 授权和令牌刷新、按项目 Profiles。
+- 工具调用频率、并发、返回大小限制，以及基于 annotations 的完整策略、自定义拦截器和审计导出。
+- Claude Desktop、Cursor、Windsurf 等宿主一键安装。
+- 本地向量数据库/嵌入模型与语义检索（见 [ADR-009](../adr/009-lexical-search-first.md)）。
+- Elicitation、Sampling、Tasks 等协议扩展；完整跨平台 Tauri 桌面发布（见 [ADR-013](../adr/013-multi-platform-desktop-tauri.md)）。
+
+## 代码入口
+
+| 路径 | 职责 |
 | --- | --- |
-| `src/main.tsx`、`src/App.tsx` | React 启动、页面导航、状态快照、事件订阅 |
-| `src/components/` | 各模块视图、共有控件、文档和图表渲染 |
-| `src/lib/api.ts`、`src/types/` | 前端请求、响应类型、网关和文档类型 |
-| `server.ts` | HTTP 路由、文档注册表、工作区文件读取和静态资源 |
-| `src/server/gatewayStore.ts` | 状态、持久化、RPC 演练、知识检索、Vault 和同步逻辑 |
-| `src/server/mcpHandler.ts`、`src/server/downstreamMcp.ts` | MCP JSON-RPC 处理与真实下游 stdio 会话 |
-| `src/cli/serve-stdio.ts` | 宿主 stdio → HTTP 薄桥与 SSE 通知转发 |
+| `server.ts` | Express API、控制台同源会话、Registry/导入助手及 MCP HTTP/SSE 入口 |
+| `src/cli.ts` | 宿主安装器、控制台登录、Codex 导入、状态与 stdio 命令 |
+| `src/server/gatewayStore.ts` | 网关状态、持久化、策略、知识、Vault 与工具目录 |
+| `src/server/mcpHandler.ts` | MCP 请求治理、工具调用及下游能力转发 |
+| `src/server/downstreamMcp.ts`、`src/server/downstreamPool.ts` | 下游 stdio / HTTP 会话、连接复用与韧性 |
+| `src/server/adapters/` | 四个宿主配置读写适配器 |
 
-前端通过 `GET /api/v1/state` 拉取快照，通过 `/api/v1/*` 提交变更，并订阅 `GET /api/v1/events`。Express 将业务操作交给 `GatewayStore`，并把它发出的事件转为 SSE。
-
-## 接口速查
-
-| 请求 | 用途 |
-| --- | --- |
-| `GET /health` | 查询进程状态、网关指标和已登记文档数量 |
-| `GET /api/v1/state`、`GET /api/v1/events` | 获取控制台快照，订阅管理事件 |
-| `POST /api/v1/sandbox/rpc` | 执行沙箱步骤或自定义方法，并返回包含审计记录的快照 |
-| `GET /api/mcp/sse`、`POST /api/mcp/messages` | MCP SSE 通知与 JSON-RPC 请求（支持批量）；通知返回 202，其余请求回传原始 id。 |
-| `GET /api/docs`、`GET /api/docs/:slug`、`GET /raw/:slug` | 读取自动发现的文档索引、详情和 Markdown 原文 |
-| `GET /prototype/` | 预览静态交互原型，兼容旧路径 `/protype/` |
-
-`/api/v1/*` 的所有方法默认需要与 MCP 共用的本机 Bearer 令牌或控制台会话，且校验本机 Host / Origin。运行 `agent-toolbox console [--port N] [--open]` 获取 60 秒内单次有效的登录链接；兑换后设置带端口名称的 HttpOnly、SameSite=Strict 会话 Cookie，只有同源请求可用。令牌不进入链接、Cookie 或日志；重启后需重新登录。脚本使用 `Authorization: Bearer <token>`。`--allow-unauthenticated` 仅跳过凭据，仍校验本机来源并限制回环绑定。`/health`、文档和 SPA 首页仍可公开读取，首页不签发会话。
-
-REST 管理接口通常返回 `{ ok, data, meta }`。具体参数和状态码以 `server.ts` 的路由为准。预期的宿主传输、类型和错误码见 [API 与 MCP 协议设计](../reference/api-mcp-spec.md)。
-
-## 维护文档
-
-控制台从各分类目录读取 Markdown。文档归档和命名约定见[文档索引](../README.md)。
-
-真实 stdio 入口、临时 Codex 配置、联调日志和环境限制见 [stdio MCP 联调](stdio-mcp-entry.md)。
-
-## 数据来源开关
-
-网关会为数据标记 `real`、`demo` 或 `fixture` 来源。真实数据和用户运行时添加的数据始终保留；开关只影响控制台展示和 MCP 工具暴露。首次创建数据文件时，可用环境变量设置默认值：
-
-```bash
-TOOLBOX_DEMO_DATA=on   # 首次默认显示演示数据；off 或未设置则隐藏
-TOOLBOX_FIXTURE=off    # 首次默认隐藏测试夹具；未设置则显示
-```
-
-环境变量只参与首次默认值，已经持久化的设置以控制台的“数据来源”开关及 `GET/PUT /api/v1/settings/visibility` 为准。测试应使用临时 `TOOLBOX_DATA_FILE` 和 `TOOLBOX_LOCK_FILE`，并在需要断言内置演示种子时显式调用 `store.setVisibility({ showDemo: true })`；需要测试夹具过滤时再设置 `showFixtures`。
+数据来源开关的具体语义及真实下游联调步骤见[快速上手](./getting-started.md)和[stdio 入口指南](./stdio-mcp-entry.md)。
