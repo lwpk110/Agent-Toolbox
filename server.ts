@@ -2198,6 +2198,14 @@ async function startServer() {
   };
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
+  // Windows has no SIGTERM for child processes. The desktop shell keeps our
+  // stdin piped and closes it on exit (or when it dies), so EOF means "shut down".
+  if (process.env.TOOLBOX_DESKTOP === '1' && process.env.TOOLBOX_SHUTDOWN_ON_STDIN_EOF === '1') {
+    process.stdin.on('end', shutdown);
+    process.stdin.on('close', shutdown);
+    process.stdin.on('error', shutdown);
+    process.stdin.resume();
+  }
   process.once('exit', dropDaemonLock);
   process.once('beforeExit', dropDaemonLock);
 
