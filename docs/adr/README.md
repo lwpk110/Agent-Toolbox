@@ -23,6 +23,7 @@
 | [ADR-013](./013-multi-platform-desktop-tauri.md) | 多端桌面客户端与 Web 共享架构（Rust / Tauri v2） | Accepted |
 | [ADR-014](./014-mcp-session-lifecycle.md) | 统一 MCP 入口会话生命周期 | Accepted |
 | [ADR-015](./015-downstream-resilience.md) | 下游健康检查、退避重启与熔断 | Accepted |
+| [ADR-016](./016-secret-intercept.md) | 统一入口密钥拦截：转发前拒绝，返回默认定打码并可配置为拒绝 | Accepted |
 
 ## 决策依赖关系图
 
@@ -53,6 +54,7 @@ flowchart TB
     ADR13["ADR-013<br/>多端桌面 (Tauri v2 / Rust)"]
     ADR14["ADR-014<br/>MCP 会话生命周期"]
     ADR15["ADR-015<br/>下游健康 / 退避 / 熔断"]
+    ADR16["ADR-016<br/>统一入口密钥拦截"]
 
     ADR7 -->|"约束功能取舍"| ADR1
     ADR7 -->|"约束验收标准"| ADR8
@@ -71,6 +73,10 @@ flowchart TB
     ADR1 -->|"下游进程树与连接池"| ADR15
     ADR8 -->|"故障时禁止演示数据回落"| ADR15
     ADR14 -->|"会话失败与下游恢复分开"| ADR15
+    ADR6 -->|"Vault 明文参与扫描"| ADR16
+    ADR7 -->|"在聚合点执行安全策略"| ADR16
+    ADR8 -->|"真实夹具验收密钥拦截"| ADR16
+    ADR4 -->|"指纹锁与密钥拦截互补"| ADR16
 ```
 
 ## 新增决策
