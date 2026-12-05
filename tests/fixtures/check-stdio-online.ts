@@ -45,4 +45,4 @@ const exit = new Promise<number | null>(resolve => child.once('exit', resolve));
 child.stdin.end();
 const exitCode = await exit;
 clearTimeout(timeout);
-fs.writeFileSync(process.argv[3], JSON.stringify({ initialize, list, call, notification, rugPull, exitCode }));
+fs.writeFileSync(process.argv[3], JSON.stringify({ initialize, list, call, notification, rugPull, exitCode, stderr }));

@@ -280,7 +280,7 @@ networkTest('stdio command policy rejects dangerous launcher arguments and ignor
 
 networkTest('custom absolute stdio commands need explicit approval and an approved official GitHub MCP binary can start', async () => {
   const g = await gateway();
-  const githubBin = process.env.TOOLBOX_TEST_GITHUB_MCP_BINARY || '/home/box/.local/bin/github-mcp-server';
+  const githubBin = process.env.TOOLBOX_TEST_GITHUB_MCP_BINARY || path.join(os.tmpdir(), 'github-mcp-server-test-binary');
   const denied = await authenticatedFetch(`${g.url}/api/v1/servers`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ name: 'unapproved-bin', protocol: 'stdio', commandOrUrl: githubBin, args: ['stdio'], defaultMode: 'pinned', connectOnStart: false }),
@@ -300,6 +300,10 @@ networkTest('custom absolute stdio commands need explicit approval and an approv
   expect(sneaked.ok).toBe(false);
   const afterSneak: any = await (await authenticatedFetch(`${g.url}/api/v1/state`)).json();
   expect(afterSneak.data.servers.some((server: any) => server.id === 'unapproved-bin' || server.id === 'sneaked-bin')).toBe(false);
+
+  // Keep the custom-command approval gate mandatory everywhere. Starting the
+  // real GitHub MCP server is an optional integration probe for configured hosts.
+  if (!process.env.TOOLBOX_TEST_GITHUB_MCP_BINARY || !fs.existsSync(githubBin)) return;
 
   const added = await authenticatedFetch(`${g.url}/api/v1/servers`, {
     method: 'POST', headers: { 'content-type': 'application/json' },

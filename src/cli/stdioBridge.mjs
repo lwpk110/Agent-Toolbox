@@ -190,10 +190,16 @@ export async function runStdioBridge({ baseUrl, host, credentials }) {
     process.off('SIGINT', onSignal);
     process.off('SIGTERM', onSignal);
     if (hard) {
+      if (process.platform === 'win32') {
+        process.exitCode = 0;
+        return;
+      }
       try { process.kill(process.pid, 'SIGKILL'); } catch { /* already exiting */ }
       return;
     }
-    process.exit(0);
+    // Let Node finish closing undici and Web Stream handles. Forcing process.exit
+    // while an SSE reader is unwinding can abort Node on Windows (0xC0000409).
+    process.exitCode = 0;
   };
   const onSignal = () => { void finish(true); };
   process.once('SIGINT', onSignal);

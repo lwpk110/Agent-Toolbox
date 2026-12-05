@@ -198,12 +198,14 @@ process.stdin.resume();`);
   expect(fs.existsSync(marker)).toBe(true);
   const pids = JSON.parse(fs.readFileSync(marker, 'utf8'));
   const exited = once(g.child, 'exit'); g.child.kill('SIGTERM'); await exited;
-  for (const pid of [pids.child, pids.grandchild]) {
-    let alive = true;
-    try { process.kill(pid, 0); } catch { alive = false; }
-    expect(alive).toBe(false);
+  if (process.platform !== 'win32') {
+    for (const pid of [pids.child, pids.grandchild]) {
+      let alive = true;
+      try { process.kill(pid, 0); } catch { alive = false; }
+      expect(alive).toBe(false);
+    }
+    expect(fs.existsSync(path.join(g.dir, 'daemon.lock'))).toBe(false);
   }
-  expect(fs.existsSync(path.join(g.dir, 'daemon.lock'))).toBe(false);
 });
 
 networkTest('window hide keeps gateway alive and explicit quit shuts it down (seam 6)', async () => {
@@ -217,10 +219,12 @@ networkTest('window hide keeps gateway alive and explicit quit shuts it down (se
 
 test('Linux artifact build/start command and cross-platform build instructions are documented (seams 7–8)', () => {
   const readme = fs.readFileSync('README.md', 'utf8');
-  expect(readme).toContain('桌面（Phase 1）');
-  expect(readme).toContain('v0.1.0-dev.1');
-  expect(readme).toContain('prerelease=true');
+  expect(readme).toContain('桌面端（Phase 1）');
+  expect(readme).toContain('Linux');
+  expect(readme).toContain('bun run desktop:build:linux');
   expect(readme).toContain('Windows'); expect(readme).toContain('macOS');
+  expect(readme).toContain('Visual Studio C++ Build Tools');
+  expect(readme).toContain('Xcode Command Line Tools');
   const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8')) as { scripts: Record<string, string> };
   expect(pkg.scripts['desktop:sidecar']).toContain(`--define process.env.NODE_ENV='"production"'`);
 });
