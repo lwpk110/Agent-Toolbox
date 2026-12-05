@@ -1,8 +1,20 @@
 # Agent-Toolbox 系统架构设计文档
 
-本文档定义 **Agent-Toolbox** 的总体分层架构、进程守护模型、核心子系统职责边界、5 级可插拔中间件管道、双层 Skill 动态运行时以及三位一体本地向量引擎的工程实现蓝图。
+本文档说明 **Agent-Toolbox** 的系统分层、进程模型和目标架构，并标注哪些能力已经从设计进入真实运行路径。当前服务由 Express 网关管理真实下游连接；状态和部分业务记录会持久化，控制台另保留隔离的演示/夹具数据与 JSON-RPC 沙箱。
 
-控制台当前采用 Express 与内存网关。代码入口及已接通的接口见[当前实现](../guides/current-implementation.md)。
+实现现状及边界见[当前实现](../guides/current-implementation.md)。下表区分已落地能力与仍按 ADR 延后或分阶段演进的部分。
+
+| 架构区域 | 当前状态 |
+| --- | --- |
+| 单机守护进程、stdio 桥、四宿主配置适配 | 已落地；适配器的传输能力各有差异。 |
+| MCP HTTP 会话、SSE 兼容入口、下游连接池和韧性 | 已落地真实路径，见 ADR-014、ADR-015。 |
+| 工具锁、Quarantine、HITL、Vault 和密钥拦截 | 已在统一入口落地，策略细节仍演进。 |
+| 双层 Skill 挂载和词法知识检索 | 已落地；语义向量引擎按 ADR-009 暂缓。 |
+| GitHub Contents 同步 | 已落地专用分支路径；不是完整云端托管服务。 |
+| Rust/Tauri 多端桌面 | ADR-013 分阶段演进；当前 Phase 1 以 Linux AppImage 路径为主。 |
+| 个人云端自托管网关 | 可选方向，见 ADR-017；不属于当前本地网关运行能力。 |
+
+下方图示用于表达目标模块关系和已实现组件的交互边界；图中向量引擎、完整策略管道和声明式云同步等仍在规划的部分不表示已经启用。
 
 业务模块的数据归属、职责和迁移顺序见[功能模块与领域模型](./domain-model.md)。
 
@@ -31,14 +43,14 @@ flowchart LR
         MW["5 级可插拔中间件管道<br/>Profile -> Quarantine -> HITL -> Vault -> Redact/Budget"]
         RT["Lazy Discovery 路由引擎<br/>Pinned 常驻 + 5 元工具三段式发现"]
         SK["双层 Skill 热插拔运行时<br/>SKILL.md 指令层 + 动态工具注入"]
-        KB["三位一体本地向量引擎<br/>LanceDB / SQLite-vec (1536d)"]
-        GO["GitHub GitOps 与 Local Vault 管理器<br/>Manifest / Lockfile / 本地加密存储"]
+        KB["知识检索（当前词法）<br/>本地向量引擎按 ADR-009 延后"]
+        GO["GitHub 专用分支同步与 Local Vault<br/>Manifest / Lockfile / 本地加密存储"]
         UI["Express REST API + SSE 事件总线<br/>驱动 Web 管理控制台"]
     end
 
     subgraph Downstream["下游能力与持久化层"]
         D1["外部 MCP 连接池<br/>github / postgres / brave / slack / scraper"]
-        D2["本地数据存储<br/>~/.agent-toolbox/ (vault.enc / vector.db / lock)"]
+        D2["本地状态与密钥存储<br/>TOOLBOX_HOME / 数据文件 / Schema 锁"]
         D3["GitHub 声明式配置仓库<br/>toolbox.manifest.json + SKILL.md + docs"]
     end
 
@@ -70,11 +82,11 @@ flowchart LR
 ```mermaid
 sequenceDiagram
     autonumber
-    participant Host as AI Agent Host (如 Claude Code)
-    participant Proxy as stdio-proxy (< 8MB)
-    participant Lock as ~/.agent-toolbox/daemon.lock
-    participant GW as toolbox-gateway Daemon
-    participant Pool as 下游 MCP 连接池
+    participant Host as "AI Agent Host (如 Claude Code)"
+    participant Proxy as "stdio-proxy (< 8 MB)"
+    participant Lock as "~/.agent-toolbox/daemon.lock"
+    participant GW as "toolbox-gateway Daemon"
+    participant Pool as "下游 MCP 连接池"
 
     Host->>Proxy: 启动子进程并发送 JSON-RPC initialize
     Proxy->>Lock: 检查 PID 锁与 IPC 端口存活探测 (/health)
@@ -83,7 +95,7 @@ sequenceDiagram
     else 守护进程未运行
         Proxy->>GW: detached 模式后台拉起 toolbox-gateway
         GW->>Lock: 获取文件排他锁并写入 PID + 端口
-        GW->>Pool: 初始化下游 MCP 连接与向量引擎写锁
+        GW->>Pool: 初始化已启用的下游 MCP 连接
         GW-->>Proxy: /health 就绪
     end
     Proxy->>GW: 建立长连接会话 (携带 clientId & hostType)
@@ -149,11 +161,11 @@ flowchart LR
 ```mermaid
 sequenceDiagram
     autonumber
-    participant Agent as AI Agent (如 Claude Code)
-    participant GW as Agent-Toolbox Gateway
-    participant Vec as Trinity Vector Engine
-    participant RT as Skill Bundle Runtime
-    participant Bus as SSE Event Bus / Web UI
+    participant Agent as "AI Agent (如 Claude Code)"
+    participant GW as "Agent-Toolbox Gateway"
+    participant Vec as "Trinity Vector Engine (规划中)"
+    participant RT as "Skill Bundle Runtime"
+    participant Bus as "SSE Event Bus / Web UI"
 
     Agent->>GW: tools/call("toolbox__discover_capabilities", { query: "扫描依赖安全漏洞" })
     GW->>Vec: 语义检索 Lazy Tools 与 Standby Skills (L1 元数据)
