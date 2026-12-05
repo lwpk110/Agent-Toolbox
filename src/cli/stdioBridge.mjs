@@ -40,6 +40,8 @@ export async function runStdioBridge({ baseUrl, host, credentials }) {
   baseUrl = baseUrl.replace(/\/$/, '');
   let session;
   let chain = Promise.resolve();
+  // Lifetime covers every in-flight fetch so SIGTERM/EOF can unblock await chain.
+  const lifetime = new AbortController();
   const headers = (active = session) => ({
     ...credentials(),
     ...(host ? { 'X-Toolbox-Host': host } : {}),
@@ -47,7 +49,7 @@ export async function runStdioBridge({ baseUrl, host, credentials }) {
   });
 
   async function subscribe(active, ready) {
-    const signal = active.controller.signal;
+    const signal = AbortSignal.any([active.controller.signal, lifetime.signal]);
     while (!signal.aborted) {
       try {
         const response = await fetch(`${baseUrl}/api/mcp/sse`, {
@@ -80,6 +82,8 @@ export async function runStdioBridge({ baseUrl, host, credentials }) {
     if (session === active) session = undefined;
     active.controller.abort();
     try {
+      // Intentionally not tied to lifetime: shutdown still needs a best-effort DELETE
+      // after aborting in-flight work so the gateway can close notification streams.
       await fetch(`${baseUrl}/api/mcp`, {
         method: 'DELETE', headers: headers(active), signal: AbortSignal.timeout(1000),
       });
@@ -95,7 +99,8 @@ export async function runStdioBridge({ baseUrl, host, credentials }) {
     try {
       const response = await fetch(`${baseUrl}/api/mcp/messages`, {
         method: 'POST', headers: { 'Content-Type': 'application/json', ...headers(active) },
-        body: JSON.stringify(message), signal: AbortSignal.timeout(timeout),
+        body: JSON.stringify(message),
+        signal: AbortSignal.any([AbortSignal.timeout(timeout), lifetime.signal]),
       });
       if (response.status === 202 || response.status === 204) return;
       if (!response.ok) {
@@ -116,7 +121,7 @@ export async function runStdioBridge({ baseUrl, host, credentials }) {
           // Both the response and the notification stream must be ready before the host makes calls.
           await new Promise((resolve, reject) => {
             const timeoutSignal = AbortSignal.timeout(10000);
-            const signal = AbortSignal.any([controller.signal, timeoutSignal]);
+            const signal = AbortSignal.any([controller.signal, timeoutSignal, lifetime.signal]);
             const fail = () => reject(new Error('Session SSE connection closed or timed out'));
             signal.addEventListener('abort', fail, { once: true });
             void subscribe(next, () => {
@@ -135,6 +140,7 @@ export async function runStdioBridge({ baseUrl, host, credentials }) {
         output(reply);
       }
     } catch (error) {
+      if (lifetime.signal.aborted) return;
       console.error(`[stdio] Gateway unavailable: ${String(error)}`);
       const errors = calls
         .filter(item => item && typeof item === 'object' && 'id' in item)
@@ -145,7 +151,7 @@ export async function runStdioBridge({ baseUrl, host, credentials }) {
 
   const input = createInterface({ input: createReadStream('', { fd: 0, autoClose: false }), crlfDelay: Infinity });
   function handleLine(line) {
-    if (!line.trim()) return;
+    if (!line.trim() || lifetime.signal.aborted) return;
     let message;
     try {
       message = JSON.parse(line);
@@ -158,22 +164,40 @@ export async function runStdioBridge({ baseUrl, host, credentials }) {
     else chain = chain.then(() => forward(message));
   }
   input.on('line', handleLine);
-  await new Promise(resolve => {
-    const interrupt = () => {
-      input.close();
-      session?.controller.abort();
-    };
-    process.once('SIGINT', interrupt);
-    process.once('SIGTERM', interrupt);
-    input.once('close', async () => {
-      try {
-        await chain;
-      } finally {
-        process.off('SIGINT', interrupt);
-        process.off('SIGTERM', interrupt);
-        await closeSession(session);
-        resolve(undefined);
-      }
-    });
-  });
+
+  let exiting = false;
+  /**
+   * Tear down the bridge.
+   * - EOF (stdin close): process.exit(0) is enough.
+   * - SIGTERM/SIGINT: Node + undici can refuse to honor process.exit while an SSE
+   *   body reader remains locked after a signal. Pre-#80 binaries relied on the
+   *   default SIGTERM disposition (no handler). After best-effort DELETE, escalate
+   *   to SIGKILL so test afterEach hooks and host stop sequences are not stuck.
+   */
+  const finish = async (hard) => {
+    if (exiting) return;
+    exiting = true;
+    input.removeListener('line', handleLine);
+    try { input.close(); } catch { /* already closed */ }
+    lifetime.abort();
+    session?.controller.abort();
+    try {
+      await Promise.race([chain, delay(1000).catch(() => {})]);
+    } catch { /* ignore forward errors during shutdown */ }
+    try {
+      await closeSession(session);
+    } catch { /* best-effort */ }
+    process.off('SIGINT', onSignal);
+    process.off('SIGTERM', onSignal);
+    if (hard) {
+      try { process.kill(process.pid, 'SIGKILL'); } catch { /* already exiting */ }
+      return;
+    }
+    process.exit(0);
+  };
+  const onSignal = () => { void finish(true); };
+  process.once('SIGINT', onSignal);
+  process.once('SIGTERM', onSignal);
+  input.once('close', () => { void finish(false); });
+  await new Promise(() => {});
 }
