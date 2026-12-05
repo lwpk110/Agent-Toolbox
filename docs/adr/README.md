@@ -24,6 +24,7 @@
 | [ADR-014](./014-mcp-session-lifecycle.md) | 统一 MCP 入口会话生命周期 | Accepted |
 | [ADR-015](./015-downstream-resilience.md) | 下游健康检查、退避重启与熔断 | Accepted |
 | [ADR-016](./016-secret-intercept.md) | 统一入口密钥拦截：转发前拒绝，返回默认定打码并可配置为拒绝 | Accepted |
+| [ADR-017](./017-personal-cloud-deployment.md) | 个人自托管云端部署网关（VPS / Cloudflare / GitHub / GCP 等） | Proposed |
 
 ## 决策依赖关系图
 
@@ -55,6 +56,7 @@ flowchart TB
     ADR14["ADR-014<br/>MCP 会话生命周期"]
     ADR15["ADR-015<br/>下游健康 / 退避 / 熔断"]
     ADR16["ADR-016<br/>统一入口密钥拦截"]
+    ADR17["ADR-017<br/>个人自托管云端部署"]
 
     ADR7 -->|"约束功能取舍"| ADR1
     ADR7 -->|"约束验收标准"| ADR8
@@ -77,6 +79,14 @@ flowchart TB
     ADR7 -->|"在聚合点执行安全策略"| ADR16
     ADR8 -->|"真实夹具验收密钥拦截"| ADR16
     ADR4 -->|"指纹锁与密钥拦截互补"| ADR16
+    ADR7 -->|"单租户自托管延伸，不做多租户 SaaS"| ADR17
+    ADR1 -->|"单实例有状态网关"| ADR17
+    ADR6 -->|"平台 Secret 注入 Master Key + GitOps 重建"| ADR17
+    ADR12 -->|"远程控制台需 Secure Cookie 与允许名单"| ADR17
+    ADR14 -->|"重启与缩容重置会话"| ADR17
+    ADR15 -->|"健康与熔断状态仅在内存"| ADR17
+    ADR16 -->|"云端入口默认开启密钥拦截"| ADR17
+    ADR8 -->|"真实 TLS / 反代 / 鉴权验收"| ADR17
 ```
 
 ## 新增决策
