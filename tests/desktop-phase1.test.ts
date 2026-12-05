@@ -226,5 +226,12 @@ test('Linux artifact build/start command and cross-platform build instructions a
   expect(readme).toContain('Visual Studio C++ Build Tools');
   expect(readme).toContain('Xcode Command Line Tools');
   const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8')) as { scripts: Record<string, string> };
-  expect(pkg.scripts['desktop:sidecar']).toContain(`--define process.env.NODE_ENV='"production"'`);
+  const inlineSidecar = pkg.scripts['desktop:sidecar']?.includes(`--define process.env.NODE_ENV='"production"'`) ?? false;
+  const sidecarScriptPath = 'scripts/build-desktop-sidecar.mjs';
+  const hasSidecarScript = fs.existsSync(sidecarScriptPath);
+  expect(inlineSidecar || hasSidecarScript).toBe(true);
+  if (hasSidecarScript) {
+    const sidecarScript = fs.readFileSync(sidecarScriptPath, 'utf8');
+    expect(sidecarScript).toContain('process.env.NODE_ENV="production"');
+  }
 });

@@ -124,7 +124,7 @@ export async function runStdioBridge({ baseUrl, host, credentials }) {
             const signal = AbortSignal.any([controller.signal, timeoutSignal, lifetime.signal]);
             const fail = () => reject(new Error('Session SSE connection closed or timed out'));
             signal.addEventListener('abort', fail, { once: true });
-            void subscribe(next, () => {
+            next.subscribePromise = subscribe(next, () => {
               signal.removeEventListener('abort', fail);
               resolve(undefined);
             });
@@ -149,7 +149,8 @@ export async function runStdioBridge({ baseUrl, host, credentials }) {
     }
   }
 
-  const input = createInterface({ input: createReadStream('', { fd: 0, autoClose: false }), crlfDelay: Infinity });
+  const stdinStream = createReadStream('', { fd: 0, autoClose: false });
+  const input = createInterface({ input: stdinStream, crlfDelay: Infinity });
   function handleLine(line) {
     if (!line.trim() || lifetime.signal.aborted) return;
     let message;
@@ -166,6 +167,8 @@ export async function runStdioBridge({ baseUrl, host, credentials }) {
   input.on('line', handleLine);
 
   let exiting = false;
+  let resolveDone;
+  const done = new Promise(resolve => { resolveDone = resolve; });
   /**
    * Tear down the bridge.
    * - EOF (stdin close): process.exit(0) is enough.
@@ -179,31 +182,35 @@ export async function runStdioBridge({ baseUrl, host, credentials }) {
     exiting = true;
     input.removeListener('line', handleLine);
     try { input.close(); } catch { /* already closed */ }
+    try { stdinStream.destroy(); } catch { /* already closed */ }
     lifetime.abort();
-    session?.controller.abort();
+    const activeSession = session;
+    activeSession?.controller.abort();
     try {
       await Promise.race([chain, delay(1000).catch(() => {})]);
     } catch { /* ignore forward errors during shutdown */ }
     try {
-      await closeSession(session);
+      await closeSession(activeSession);
     } catch { /* best-effort */ }
+    try {
+      await Promise.race([activeSession?.subscribePromise, delay(500)]);
+    } catch { /* best-effort SSE reader teardown */ }
     process.off('SIGINT', onSignal);
     process.off('SIGTERM', onSignal);
     if (hard) {
-      if (process.platform === 'win32') {
-        process.exitCode = 0;
-        return;
+      if (process.platform !== 'win32' && typeof Bun === 'undefined') {
+        try { process.kill(process.pid, 'SIGKILL'); } catch { /* already exiting */ }
       }
-      try { process.kill(process.pid, 'SIGKILL'); } catch { /* already exiting */ }
-      return;
     }
+    if (typeof Bun !== 'undefined') process.exit(0);
     // Let Node finish closing undici and Web Stream handles. Forcing process.exit
     // while an SSE reader is unwinding can abort Node on Windows (0xC0000409).
     process.exitCode = 0;
+    resolveDone();
   };
   const onSignal = () => { void finish(true); };
   process.once('SIGINT', onSignal);
   process.once('SIGTERM', onSignal);
   input.once('close', () => { void finish(false); });
-  await new Promise(() => {});
+  await done;
 }
