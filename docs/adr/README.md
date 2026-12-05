@@ -21,6 +21,8 @@
 | [ADR-011](./011-sync-dedicated-branch.md) | 同步推送专用分支，不覆盖基线锁 | Accepted |
 | [ADR-012](./012-console-session-auth.md) | 控制台与 /api/v1 同源会话鉴权 | Accepted |
 | [ADR-013](./013-multi-platform-desktop-tauri.md) | 多端桌面客户端与 Web 共享架构（Rust / Tauri v2） | Accepted |
+| [ADR-014](./014-mcp-session-lifecycle.md) | 统一 MCP 入口会话生命周期 | Accepted |
+| [ADR-015](./015-downstream-resilience.md) | 下游健康检查、退避重启与熔断 | Accepted |
 
 ## 决策依赖关系图
 
@@ -49,6 +51,8 @@ flowchart TB
     ADR11["ADR-011<br/>同步到专用分支"]
     ADR12["ADR-012<br/>控制台同源会话鉴权"]
     ADR13["ADR-013<br/>多端桌面 (Tauri v2 / Rust)"]
+    ADR14["ADR-014<br/>MCP 会话生命周期"]
+    ADR15["ADR-015<br/>下游健康 / 退避 / 熔断"]
 
     ADR7 -->|"约束功能取舍"| ADR1
     ADR7 -->|"约束验收标准"| ADR8
@@ -61,6 +65,12 @@ flowchart TB
     ADR1 -->|"桌面托盘托管 + 无头 Daemon"| ADR13
     ADR6 -->|"OS 钥匙串托管 Master Key"| ADR13
     ADR7 -->|"桌面壳与 Web 共享网关接口"| ADR13
+    ADR7 -->|"统一入口会话由网关签发"| ADR14
+    ADR8 -->|"真实听端口与会话验收"| ADR14
+    ADR12 -->|"CORS / 鉴权边界不覆盖 MCP 会话"| ADR14
+    ADR1 -->|"下游进程树与连接池"| ADR15
+    ADR8 -->|"故障时禁止演示数据回落"| ADR15
+    ADR14 -->|"会话失败与下游恢复分开"| ADR15
 ```
 
 ## 新增决策
