@@ -41,7 +41,7 @@ describe('GatewayStore persistence', () => {
 
     const serialized = fs.readFileSync(dataFile, 'utf8');
     expect(serialized).not.toContain(plaintext);
-    expect(fs.statSync(path.join(path.dirname(dataFile), '.vault-key')).mode & 0o777).toBe(0o600);
+    if (process.platform !== 'win32') expect(fs.statSync(path.join(path.dirname(dataFile), '.vault-key')).mode & 0o777).toBe(0o600);
 
     const second = new GatewayStore({ dataFile });
     expect(second.redactSensitiveText(`value=${plaintext}`)).toBe('value=[REDACTED_BY_TOOLBOX]');
@@ -78,7 +78,7 @@ describe('GatewayStore persistence', () => {
     expect(fs.readFileSync(keyFile, 'utf8')).toBe('short');
   });
 
-  test('flushes and exits when receiving SIGTERM', async () => {
+  (process.platform === 'win32' ? test.skip : test)('flushes and exits when receiving SIGTERM', async () => {
     const dataFile = makeDataFile();
     const moduleUrl = new URL('../src/server/persistence.ts', import.meta.url).href;
     const script = `import { GatewayPersistence } from ${JSON.stringify(moduleUrl)}; const p = new GatewayPersistence(${JSON.stringify(dataFile)}); p.schedule({ marker: 'flushed' }); setInterval(() => {}, 10000); setImmediate(() => process.kill(process.pid, 'SIGTERM'));`;
