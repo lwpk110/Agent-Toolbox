@@ -37,8 +37,22 @@ function hasFlag(args: string[], flag: string): boolean {
 async function runStdioProxy(args: string[]): Promise<void> {
   const host = getFlagValue(args, '--host') || process.env.TOOLBOX_HOST || 'codex';
   const port = Number(getFlagValue(args, '--port') || process.env.PORT || 3000);
-  const { baseUrl } = await ensureDaemonRunning({ port, workspaceRoot: WORKSPACE_ROOT });
-  await runStdioBridge({ baseUrl, host, credentials: mcpHeaders });
+  const explicitUrl = process.env.TOOLBOX_GATEWAY_URL;
+  const resolveBaseUrl = explicitUrl
+    ? async () => explicitUrl
+    : async (opts?: { spawn?: boolean }) => {
+        if (opts?.spawn === false) {
+          const lock = readDaemonLock();
+          const targetPort = lock?.port ?? port;
+          if (await probeDaemonHealth(targetPort)) {
+            return `http://127.0.0.1:${targetPort}`;
+          }
+          return null;
+        }
+        return (await ensureDaemonRunning({ port, workspaceRoot: WORKSPACE_ROOT })).baseUrl;
+      };
+  const baseUrl = (await resolveBaseUrl()) || `http://127.0.0.1:${port}`;
+  await runStdioBridge({ baseUrl, resolveBaseUrl, host, credentials: mcpHeaders });
 }
 function gatewayUrlFromPort(port: number): string {
   return (process.env.TOOLBOX_GATEWAY_URL || `http://127.0.0.1:${port}`).replace(/\/$/, '');
