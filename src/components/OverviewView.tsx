@@ -288,10 +288,10 @@ export function OverviewView({
         <div className="box-b">
           <div className="topo">
             <div className="topo-col">
-              <span className="cap">你的 AI Agent（{state.hosts.length}）</span>
+              <span className="cap">你的 AI Agent（{state.hosts.filter((h) => h.online).length}/{state.hosts.length} 在线）</span>
               {state.hosts.map((h) => (
                 <div key={h.id} className="node">
-                  <ProtoIcon name="dot" />
+                  <ProtoIcon name="dot" className={h.online ? '' : 'off'} />
                   <span className="od-fill">{h.name}</span>
                   {h.custom && <span className="tag">自定义</span>}
                 </div>

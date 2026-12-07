@@ -260,11 +260,15 @@ export function KnowledgeView({
         <div className="stat" style={{ cursor: 'default' }}>
           <span className="lbl">找得准不准</span>
           <span className="num">{state.vectorHealth.recallRate}</span>
-          <span className="sub ok">召回率 · 良好</span>
+          <span className={state.vectorHealth.recallRate === '—' ? 'sub muted' : 'sub ok'}>
+            {state.vectorHealth.recallRate === '—' ? '暂无检索样本' : '召回率 · 良好'}
+          </span>
         </div>
         <div className="stat" style={{ cursor: 'default' }}>
           <span className="lbl">查找速度</span>
-          <span className="num">{state.vectorHealth.p95LatencyMs}ms</span>
+          <span className="num">
+            {state.vectorHealth.p95LatencyMs > 0 ? `${state.vectorHealth.p95LatencyMs}ms` : '—'}
+          </span>
           <span className="sub">95% 的查询快于此</span>
         </div>
         <div className="stat" style={{ cursor: 'default' }}>

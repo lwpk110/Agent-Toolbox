@@ -11,6 +11,7 @@ async function handleSingleRpcMessage(
   msg: Record<string, unknown>,
   hostHint: string
 ): Promise<Record<string, unknown> | null> {
+  const startedPerf = performance.now();
   const hasId = msg.id !== undefined && msg.id !== null;
   const id = hasId ? msg.id : null;
   const method = typeof msg.method === 'string' ? msg.method : '';
@@ -22,7 +23,7 @@ async function handleSingleRpcMessage(
   // JSON-RPC notifications (no id) do not receive a JSON-RPC response body
   if (!hasId) {
     if (method === 'notifications/initialized') {
-      gatewayStore.recordHostHeartbeat(hostHint, { latencyMs: 4 });
+      gatewayStore.recordHostHeartbeat(hostHint, { latencyMs: Math.max(1, Math.round(performance.now() - startedPerf)) });
     }
     return null;
   }
@@ -44,7 +45,7 @@ async function handleSingleRpcMessage(
         ? 'antigravity'
         : hostHint;
 
-    gatewayStore.recordHostHeartbeat(resolvedHost, { latencyMs: 4 });
+    gatewayStore.recordHostHeartbeat(resolvedHost, { latencyMs: Math.max(1, Math.round(performance.now() - startedPerf)) });
     const requestedVersion =
       typeof params.protocolVersion === 'string' && params.protocolVersion.trim()
         ? params.protocolVersion.trim()
@@ -70,7 +71,7 @@ async function handleSingleRpcMessage(
   }
 
   if (method === 'ping') {
-    gatewayStore.recordHostHeartbeat(hostHint, { latencyMs: 2 });
+    gatewayStore.recordHostHeartbeat(hostHint, { latencyMs: Math.max(1, Math.round(performance.now() - startedPerf)) });
     return {
       jsonrpc: '2.0',
       id,

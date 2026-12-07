@@ -135,7 +135,12 @@ export function createMcpHandler(store: GatewayStore) {
         ('id' in msg && msg.id !== null && typeof msg.id !== 'string' && typeof msg.id !== 'number')) {
       return rpcError(null, -32600, 'Invalid Request');
     }
-    if (!('id' in msg)) return null;
+    if (!('id' in msg)) {
+      if (msg.method === 'notifications/initialized' && context.hostName) {
+        store.recordHostHeartbeat(context.hostName);
+      }
+      return null;
+    }
     const controller = new AbortController();
     const key = context.sessionId || crypto.randomUUID();
     const calls = inFlight.get(key) || new Map<string | number, AbortController>();
@@ -152,6 +157,7 @@ export function createMcpHandler(store: GatewayStore) {
   };
   async function execute(msg: Record<string, any>, context: McpCallContext, signal: AbortSignal): Promise<any> {
     const started = Date.now();
+    const startedPerf = performance.now();
     const hostName = context.hostName || msg.params?.clientInfo?.name || 'Unknown Host';
     let response: any;
     let mintedToken: string | undefined;
@@ -282,6 +288,10 @@ export function createMcpHandler(store: GatewayStore) {
       response = rpcError(msg.id, error instanceof RpcError ? error.code : -32603, error instanceof Error ? error.message : String(error), error instanceof RpcError ? error.data : undefined);
     }
     if (signal.aborted) { release?.(); return null; }
+    const elapsedMs = Math.max(1, Math.round(performance.now() - startedPerf));
+    if (context.hostName || (msg.method === 'initialize' && typeof msg.params?.clientInfo?.name === 'string')) {
+      store.recordHostHeartbeat(hostName, { latencyMs: elapsedMs });
+    }
     if (msg.method === 'tools/call') {
       // A downstream can echo its token in a result. Keep that ephemeral value out of audit/state.
       const auditResponse = mintedToken ? JSON.parse(JSON.stringify(response).split(mintedToken).join('[REDACTED_BY_TOOLBOX]')) : response;

@@ -187,3 +187,74 @@ test('uses environment settings only as first-run defaults', async () => {
     else process.env.TOOLBOX_DEMO_DATA = previous;
   }
 });
+
+test('gates host online status, latencies, and vector health behind showDemo while tracking real MCP heartbeats', async () => {
+  const store = makeStore(false, false);
+  const initial = store.getSnapshot();
+
+  const hostIds = initial.hosts.map((h) => h.id);
+  for (const id of ['antigravity', 'claude', 'codex', 'opencode']) {
+    expect(hostIds).toContain(id);
+  }
+  for (const host of initial.hosts) {
+    expect(host.online).toBe(false);
+    expect(host.latencyMs).toBe(0);
+  }
+  expect(initial.vectorHealth.recallRate).toBe('—');
+  expect(initial.vectorHealth.p95LatencyMs).toBe(0);
+
+  store.setVisibility({ showDemo: true });
+  const demo = store.getSnapshot();
+  expect(demo.hosts.every((h) => h.online && h.latencyMs > 0)).toBe(true);
+  expect(demo.vectorHealth.recallRate).toBe('98.6%');
+  expect(demo.vectorHealth.p95LatencyMs).toBe(11);
+
+  store.setVisibility({ showDemo: false });
+  const handler = createMcpHandler(store);
+  await handler(
+    {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: {
+        protocolVersion: '2025-06-18',
+        clientInfo: { name: 'antigravity', version: '1.0.0' },
+      },
+    },
+    { hostName: 'Antigravity' }
+  );
+  store.recordHostHeartbeat('Antigravity', { sessionDelta: 1 });
+
+  const afterConnect = store.getSnapshot();
+  const antigravity = afterConnect.hosts.find((h) => h.id === 'antigravity');
+  const codex = afterConnect.hosts.find((h) => h.id === 'codex');
+  expect(antigravity?.online).toBe(true);
+  expect(antigravity?.latencyMs).toBeGreaterThan(0);
+  expect(codex?.online).toBe(false);
+  expect(codex?.latencyMs).toBe(0);
+
+  store.recordHostHeartbeat('Antigravity', { sessionDelta: -1 });
+  const afterDisconnect = store.getSnapshot();
+  expect(afterDisconnect.hosts.find((h) => h.id === 'antigravity')?.online).toBe(false);
+  expect(afterDisconnect.hosts.find((h) => h.id === 'antigravity')?.latencyMs).toBe(0);
+});
+
+test('does not re-emit quarantine.detected or ping demo servers on repeated tools/list calls', async () => {
+  const store = makeStore(false, true);
+  const events: string[] = [];
+  store.events.on('gateway-event', (ev: { type: string }) => {
+    events.push(ev.type);
+  });
+
+  const handler = createMcpHandler(store);
+  await handler({ jsonrpc: '2.0', id: 1, method: 'tools/list' }, { hostName: 'Antigravity' });
+  const firstQuarantines = events.filter((e) => e === 'quarantine.detected').length;
+  expect(events).not.toContain('server.pinged');
+
+  events.length = 0;
+  await handler({ jsonrpc: '2.0', id: 2, method: 'tools/list' }, { hostName: 'Antigravity' });
+  const secondQuarantines = events.filter((e) => e === 'quarantine.detected').length;
+  expect(firstQuarantines <= 1).toBe(true);
+  expect(secondQuarantines).toBe(0);
+  expect(events).not.toContain('server.pinged');
+});
