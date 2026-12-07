@@ -2507,6 +2507,7 @@ function openMcpGetStream(response: express.Response, onClose?: () => void): Mcp
         return;
       }
       stream.session.activity = performance.now();
+      gatewayStore.recordHostHeartbeat(stream.session.host);
     }
     response.write(': ping\n\n');
   }, 25000);

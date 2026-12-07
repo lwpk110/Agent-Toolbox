@@ -97,27 +97,36 @@ class GitHubContentsRemote implements GitHubSyncRemote {
     return guardedFetch(url, init, { allowPrivateNetwork: this.allowPrivateNetwork });
   }
 
+  private async readJsonSafe<T>(response: Response): Promise<{ parsed: T | null; raw: string }> {
+    const raw = await response.text();
+    try {
+      return { parsed: JSON.parse(raw) as T, raw };
+    } catch {
+      return { parsed: null, raw };
+    }
+  }
+
   private async ensureBranch(repo: string, branch: string, token: string): Promise<void> {
     const headers = this.headers(token);
     const refUrl = `${this.baseUrl}/repos/${repo}/git/ref/heads/${encodeURIComponent(branch)}`;
     const existing = await this.fetch(refUrl, { headers });
     if (existing.ok) return;
     if (existing.status !== 404) {
-      const body = await existing.json() as { message?: string };
-      throw new Error(`GitHub sync failed (${existing.status}): ${body.message || 'branch lookup failed'}`);
+      const { parsed: body, raw } = await this.readJsonSafe<{ message?: string }>(existing);
+      throw new Error(`GitHub sync failed (${existing.status}): ${body?.message || raw.trim().slice(0, 140) || 'branch lookup failed'}`);
     }
     const repository = await this.fetch(`${this.baseUrl}/repos/${repo}`, { headers });
-    const repositoryBody = await repository.json() as { default_branch?: string; message?: string };
-    if (!repository.ok || !repositoryBody.default_branch) throw new Error(`GitHub sync failed (${repository.status}): ${repositoryBody.message || 'default branch unavailable'}`);
+    const { parsed: repositoryBody, raw: repoRaw } = await this.readJsonSafe<{ default_branch?: string; message?: string }>(repository);
+    if (!repository.ok || !repositoryBody?.default_branch) throw new Error(`GitHub sync failed (${repository.status}): ${repositoryBody?.message || repoRaw.trim().slice(0, 140) || 'default branch unavailable'}`);
     const baseRef = await this.fetch(`${this.baseUrl}/repos/${repo}/git/ref/heads/${encodeURIComponent(repositoryBody.default_branch)}`, { headers });
-    const baseBody = await baseRef.json() as { object?: { sha?: string }; message?: string };
-    if (!baseRef.ok || !baseBody.object?.sha) throw new Error(`GitHub sync failed (${baseRef.status}): ${baseBody.message || 'default branch head unavailable'}`);
+    const { parsed: baseBody, raw: baseRaw } = await this.readJsonSafe<{ object?: { sha?: string }; message?: string }>(baseRef);
+    if (!baseRef.ok || !baseBody?.object?.sha) throw new Error(`GitHub sync failed (${baseRef.status}): ${baseBody?.message || baseRaw.trim().slice(0, 140) || 'default branch head unavailable'}`);
     const created = await this.fetch(`${this.baseUrl}/repos/${repo}/git/refs`, {
       method: 'POST', headers, body: JSON.stringify({ ref: `refs/heads/${branch}`, sha: baseBody.object.sha }),
     });
     if (!created.ok) {
-      const result = await created.json() as { message?: string };
-      throw new Error(`GitHub sync failed (${created.status}): ${result.message || 'branch creation failed'}`);
+      const { parsed: result, raw: createRaw } = await this.readJsonSafe<{ message?: string }>(created);
+      throw new Error(`GitHub sync failed (${created.status}): ${result?.message || createRaw.trim().slice(0, 140) || 'branch creation failed'}`);
     }
   }
 
@@ -129,8 +138,8 @@ class GitHubContentsRemote implements GitHubSyncRemote {
       headers: this.headers(input.token),
       body: JSON.stringify({ message: input.message, content: Buffer.from(input.content).toString('base64'), branch: input.branch, ...(existing?.sha ? { sha: existing.sha } : {}) }),
     });
-    const result = await response.json() as { commit?: { sha?: string }; message?: string };
-    if (!response.ok || !result.commit?.sha) throw new Error(`GitHub sync failed (${response.status}): ${result.message || 'commit SHA missing'}`);
+    const { parsed: result, raw } = await this.readJsonSafe<{ commit?: { sha?: string }; message?: string }>(response);
+    if (!response.ok || !result?.commit?.sha) throw new Error(`GitHub sync failed (${response.status}): ${result?.message || raw.trim().slice(0, 140) || 'commit SHA missing'}`);
     return result.commit.sha;
   }
 
@@ -141,7 +150,12 @@ class GitHubContentsRemote implements GitHubSyncRemote {
   }
 
   private headers(token: string): Record<string, string> {
-    return { authorization: `Bearer ${token}`, accept: 'application/vnd.github+json', 'x-github-api-version': '2022-11-28' };
+    return {
+      authorization: `Bearer ${token}`,
+      accept: 'application/vnd.github+json',
+      'user-agent': 'agent-toolbox-gateway',
+      'x-github-api-version': '2022-11-28',
+    };
   }
 
   private async request(input: { repo: string; branch: string; path: string; token: string }, method: 'GET') {
@@ -149,9 +163,10 @@ class GitHubContentsRemote implements GitHubSyncRemote {
     url.searchParams.set('ref', input.branch);
     const response = await this.fetch(url, { method, headers: this.headers(input.token) });
     if (response.status === 404) return undefined;
-    const result = await response.json() as { sha?: string; content: string; message?: string };
-    if (!response.ok) throw new Error(`GitHub sync failed (${response.status}): ${result.message || 'request failed'}`);
-    return result;
+    const { parsed: result, raw } = await this.readJsonSafe<{ sha?: string; content?: string; message?: string }>(response);
+    if (!response.ok) throw new Error(`GitHub sync failed (${response.status}): ${result?.message || raw.trim().slice(0, 140) || 'request failed'}`);
+    if (!result || typeof result.content !== 'string') throw new Error('GitHub sync response is not valid JSON.');
+    return result as { sha?: string; content: string; message?: string };
   }
 }
 
@@ -593,6 +608,21 @@ export const SANDBOX_SCENARIOS = [
   },
 ] as const;
 
+const HOST_ONLINE_TTL_MS = 120_000;
+const DEMO_HOST_LATENCIES: Record<string, number> = {
+  antigravity: 9,
+  claude: 11,
+  codex: 14,
+  opencode: 8,
+};
+
+function computeP95(latencies: number[]): number {
+  if (latencies.length === 0) return 0;
+  const sorted = [...latencies].sort((a, b) => a - b);
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * 0.95) - 1));
+  return sorted[idx];
+}
+
 export class GatewayStore {
   public readonly events = new EventEmitter();
   private readonly persistence: GatewayPersistence;
@@ -613,35 +643,39 @@ export class GatewayStore {
     {
       id: 'antigravity',
       name: 'Antigravity',
-      latencyMs: 9,
-      online: true,
+      latencyMs: 0,
+      online: false,
       scope: 'full',
       configSnippet: antigravityConfigSnippet(),
+      origin: 'real',
     },
     {
       id: 'claude',
       name: 'Claude Code',
-      latencyMs: 11,
-      online: true,
+      latencyMs: 0,
+      online: false,
       scope: 'full',
       configSnippet: claudeConfigSnippet(),
+      origin: 'real',
     },
     {
       id: 'codex',
       name: 'Codex CLI',
-      latencyMs: 14,
-      online: true,
+      latencyMs: 0,
+      online: false,
       scope: 'audit',
       configSnippet:
         codexConfigSnippet(),
+      origin: 'real',
     },
     {
       id: 'opencode',
       name: 'OpenCode',
-      latencyMs: 8,
-      online: true,
+      latencyMs: 0,
+      online: false,
       scope: 'audit',
       configSnippet: opencodeConfigSnippet(),
+      origin: 'real',
     },
   ];
 
@@ -1299,6 +1333,12 @@ export class GatewayStore {
   };
 
   private queryCache = new Map<string, number>();
+  private realSearchStats: { queries: number; hits: number; latencies: number[] } = {
+    queries: 0,
+    hits: 0,
+    latencies: [],
+  };
+  private realLastRebuiltAt = '';
 
   private docUpdateSeries: DocUpdatePoint[] = (() => {
     const base = [
@@ -1495,6 +1535,15 @@ export class GatewayStore {
     for (const field of arrayFields) {
       if (Array.isArray(saved[field])) Object.assign(this, { [field]: saved[field] });
     }
+    this.hosts = this.hosts.map((host) => {
+      const hasRecentHeartbeat = this.isHostLive(host);
+      return {
+        ...host,
+        activeSessions: 0,
+        online: hasRecentHeartbeat,
+        latencyMs: hasRecentHeartbeat ? host.latencyMs : 0,
+      };
+    });
     this.servers = this.servers.map(server => ({ ...server, resourceTemplates: server.resourceTemplates ?? [] }));
     if (saved.vectorHealth && typeof saved.vectorHealth === 'object') this.vectorHealth = saved.vectorHealth as VectorHealthStats;
     if (saved.sync && typeof saved.sync === 'object') {
@@ -1529,7 +1578,7 @@ export class GatewayStore {
   private applyOriginMigration(): void {
     let changed = false;
     const demoServerIds = new Set(['github', 'scraper', 'postgres', 'brave', 'slack']);
-    const demoHostIds = new Set(['antigravity', 'claude']);
+    const builtinHostIds = new Set(['antigravity', 'claude', 'codex', 'opencode']);
     const demoSkillIds = new Set([
       'ast-code-refactor',
       'security-owasp-auditor',
@@ -1539,7 +1588,17 @@ export class GatewayStore {
       'git-release-helper',
     ]);
     const demoMemoryIds = new Set(['mem-1', 'mem-2', 'mem-3', 'mem-4']);
-    for (const host of this.hosts) if (!host.origin) { host.origin = demoHostIds.has(host.id) ? 'demo' : 'real'; changed = true; }
+    for (const host of this.hosts) {
+      if (!host.origin || (builtinHostIds.has(host.id) && host.origin === 'demo')) {
+        host.origin = 'real';
+        changed = true;
+      }
+      if (!host.lastSeenAt && !(host.activeSessions && host.activeSessions > 0) && (host.online || host.latencyMs > 0)) {
+        host.online = false;
+        host.latencyMs = 0;
+        changed = true;
+      }
+    }
     for (const server of this.servers) {
       if (!server.origin) { server.origin = server.id === 'fixture' ? 'fixture' : demoServerIds.has(server.id) ? 'demo' : 'real'; changed = true; }
       if (!server.sourceType) {
@@ -1986,9 +2045,59 @@ export class GatewayStore {
     }
   }
 
+  private isHostLive(host: HostProfile): boolean {
+    if ((host.activeSessions ?? 0) > 0) return true;
+    if (!host.online || !host.lastSeenAt) return false;
+    const seenAt = Date.parse(host.lastSeenAt);
+    return Number.isFinite(seenAt) && Date.now() - seenAt < HOST_ONLINE_TTL_MS;
+  }
+
+  private projectHostForSnapshot(host: HostProfile): HostProfile {
+    const live = this.isHostLive(host);
+    if (live) {
+      return { ...host, online: true };
+    }
+    if (this.visibility.showDemo) {
+      return {
+        ...host,
+        online: true,
+        latencyMs: DEMO_HOST_LATENCIES[host.id] ?? (host.latencyMs > 0 ? host.latencyMs : 10),
+      };
+    }
+    return {
+      ...host,
+      online: false,
+      latencyMs: 0,
+    };
+  }
+
+  private projectVectorHealth(docs: KnowledgeDoc[]): VectorHealthStats {
+    const totalChunks = docs.reduce((sum, d) => sum + d.chunkCount, 0);
+    if (this.visibility.showDemo) {
+      return {
+        ...this.vectorHealth,
+        totalChunks,
+      };
+    }
+    return {
+      totalChunks,
+      recallRate:
+        this.realSearchStats.queries > 0
+          ? `${((this.realSearchStats.hits / this.realSearchStats.queries) * 100).toFixed(1)}%`
+          : '—',
+      p95LatencyMs: computeP95(this.realSearchStats.latencies),
+      orphanChunks: 0,
+      embeddingDim: this.vectorHealth.embeddingDim,
+      engineName: this.vectorHealth.engineName,
+      lastRebuiltAt: this.realLastRebuiltAt || '',
+    };
+  }
+
   public getSnapshot(): GatewayStateSnapshot {
     this.refreshHostConfigSnippets();
-    const hosts = this.hosts.filter(host => this.isOriginVisible(host.origin));
+    const hosts = this.hosts
+      .filter(host => this.isOriginVisible(host.origin))
+      .map(host => this.projectHostForSnapshot(host));
     const servers = this.servers.filter(server => this.isOriginVisible(server.origin) && (server.origin !== 'fixture' || this.visibility.showFixtures)).map(server => {
       const health = server.protocol === 'stdio' ? this.downstream.health(server.id) : downstreamPool.health(server.id);
       return {
@@ -2019,10 +2128,7 @@ export class GatewayStore {
       skills,
       docs,
       memories,
-      vectorHealth: {
-        ...this.vectorHealth,
-        totalChunks: docs.reduce((sum, d) => sum + d.chunkCount, 0),
-      },
+      vectorHealth: this.projectVectorHealth(docs),
       knowledgeAnalytics: this.getKnowledgeAnalytics(),
       vault,
       sync: this.sync,
@@ -2069,8 +2175,8 @@ export class GatewayStore {
       origin: 'real',
       id,
       name: cleanName,
-      latencyMs: Math.floor(8 + Math.random() * 10),
-      online: true,
+      latencyMs: 0,
+      online: false,
       scope: input.scope,
       configSnippet,
       custom: true,
@@ -2281,7 +2387,7 @@ export class GatewayStore {
       trustedCommand: input.approvedByUser === true && input.trustedCommand === true,
       customCommandApproved: input.approvedByUser === true && input.allowCustomCommand === true,
       allowPrivateNetwork: input.allowPrivateNetwork === true,
-      latencyMs: Math.floor(10 + Math.random() * 22),
+      latencyMs: 0,
       state: 'ok',
       fingerprint: fp,
       secretRef: secretRefNormalized,
@@ -3014,7 +3120,7 @@ export class GatewayStore {
   }
 
   public searchKnowledge(query: string): TrinitySearchResult {
-    const started = Date.now();
+    const startedPerf = performance.now();
     const q = query.trim();
     const normalized = q.toLowerCase();
     const tokens = normalized
@@ -3068,7 +3174,9 @@ export class GatewayStore {
         heading: x.chunk.heading,
         excerpt: x.chunk.content,
         score: Math.max(0.72, Math.min(0.97, x.score + 0.28)).toFixed(2),
-        latencyMs: Math.max(5, Math.min(14, 7 + Math.floor(Math.random() * 5))),
+        latencyMs: this.visibility.showDemo
+          ? Math.max(5, Math.min(14, 7 + Math.floor(Math.random() * 5)))
+          : Math.max(1, Math.round(performance.now() - startedPerf)),
       }));
 
     const memHits = this.memories
@@ -3092,8 +3200,17 @@ export class GatewayStore {
         estimatedTokens: x.skill.estimatedTokens,
       }));
 
-    const elapsed = Math.max(8, Date.now() - started + 9);
+    const realElapsed = Math.max(1, Math.round(performance.now() - startedPerf));
+    const elapsed = this.visibility.showDemo ? Math.max(8, realElapsed + 9) : realElapsed;
     if (q) {
+      this.realSearchStats.queries += 1;
+      if (docHits.length > 0 || memHits.length > 0 || routingHits.length > 0) {
+        this.realSearchStats.hits += 1;
+      }
+      this.realSearchStats.latencies.push(realElapsed);
+      if (this.realSearchStats.latencies.length > 200) {
+        this.realSearchStats.latencies.shift();
+      }
       const prevHits = this.queryCache.get(normalized) || 0;
       const isExactHit = prevHits > 0;
       const isSemanticHit = !isExactHit && (docHits.length > 0 || memHits.length > 0);
@@ -3253,15 +3370,19 @@ export class GatewayStore {
 
   public rebuildVectorIndex(): VectorHealthStats {
     const total = this.docs.reduce((sum, d) => sum + d.chunkCount, 0);
-    const todayPoint = this.docUpdateSeries[this.docUpdateSeries.length - 1];
-    if (todayPoint) {
-      todayPoint.updated += 1;
-    }
-    const latestCache = this.cacheHitSeries[this.cacheHitSeries.length - 1];
-    if (latestCache) {
-      latestCache.semanticHitRate = Number(Math.min(64.0, latestCache.semanticHitRate + 0.8).toFixed(1));
-      latestCache.hitRate = Number(Math.min(96.8, latestCache.semanticHitRate + latestCache.exactHitRate).toFixed(1));
-      latestCache.avgLatencyMs = Number(Math.max(7.2, latestCache.avgLatencyMs - 0.5).toFixed(1));
+    const visibleDocs = this.docs.filter((doc) => this.isOriginVisible(doc.origin));
+    this.realLastRebuiltAt = new Date().toISOString();
+    if (this.visibility.showDemo) {
+      const todayPoint = this.docUpdateSeries[this.docUpdateSeries.length - 1];
+      if (todayPoint) {
+        todayPoint.updated += 1;
+      }
+      const latestCache = this.cacheHitSeries[this.cacheHitSeries.length - 1];
+      if (latestCache) {
+        latestCache.semanticHitRate = Number(Math.min(64.0, latestCache.semanticHitRate + 0.8).toFixed(1));
+        latestCache.hitRate = Number(Math.min(96.8, latestCache.semanticHitRate + latestCache.exactHitRate).toFixed(1));
+        latestCache.avgLatencyMs = Number(Math.max(7.2, latestCache.avgLatencyMs - 0.5).toFixed(1));
+      }
     }
     this.vectorHealth = {
       ...this.vectorHealth,
@@ -3269,10 +3390,11 @@ export class GatewayStore {
       orphanChunks: 0,
       recallRate: '98.8%',
       p95LatencyMs: 9,
-      lastRebuiltAt: new Date().toISOString(),
+      lastRebuiltAt: this.realLastRebuiltAt,
     };
-    this.emitEvent('kb.rebuilt', this.vectorHealth);
-    return this.vectorHealth;
+    const projected = this.projectVectorHealth(visibleDocs);
+    this.emitEvent('kb.rebuilt', projected);
+    return projected;
   }
 
   public setVaultSecret(key: string, plaintext: string, serviceName?: string): { entry?: VaultEntry; error?: string } {
@@ -3638,7 +3760,15 @@ export class GatewayStore {
     for (const server of this.servers) {
       if (server.state !== 'quarantined' && (server.connectOnStart === false || !server.enabled)) server.state = 'offline';
     }
-    const active = this.servers.filter(s => (!serverId || s.id === serverId) && s.enabled && s.connectOnStart !== false && ['stdio', 'http', 'sse'].includes(s.protocol));
+    const active = this.servers.filter(
+      (s) =>
+        (!serverId || s.id === serverId) &&
+        s.enabled &&
+        s.connectOnStart !== false &&
+        s.origin !== 'demo' &&
+        (s.origin !== 'fixture' || this.visibility.showFixtures) &&
+        ['stdio', 'http', 'sse'].includes(s.protocol)
+    );
     for (const server of active) {
       try {
         if (server.protocol === 'stdio') {
@@ -3745,7 +3875,9 @@ export class GatewayStore {
         fingerprint: toolFingerprint(tool), lockedFingerprint: locked?.tools[tool.name] || '',
       };
     });
+    let quarantineChanged = false;
     if (mismatches.length) {
+      const wasQuarantined = server.state === 'quarantined';
       server.state = 'quarantined';
       for (const tool of mismatches) {
         const exposedName = `${this.servicePrefix(server.id)}${tool.name}`;
@@ -3754,6 +3886,7 @@ export class GatewayStore {
         const actual = toolFingerprint(tool);
         const previousRecord = this.quarantines.find(item => item.serverId === server.id && item.toolName === exposedName && item.actualHash === `sha256:${actual}`);
         if (previousRecord) continue;
+        quarantineChanged = true;
         const baselineSchema = baseline?.inputSchema ? JSON.stringify(baseline.inputSchema, null, 2) : '';
         const liveSchema = JSON.stringify(tool.inputSchema ?? {}, null, 2);
         const baselineSigned = baseline ? signedToolText({
@@ -3783,7 +3916,9 @@ export class GatewayStore {
         };
         this.quarantines = [record, ...this.quarantines.filter(item => item.serverId !== server.id || item.toolName !== exposedName)];
       }
-      this.emitEvent('quarantine.detected', { serverId: server.id });
+      if (!wasQuarantined || quarantineChanged) {
+        this.emitEvent('quarantine.detected', { serverId: server.id });
+      }
     } else if (corruptLock) {
       server.state = 'quarantined';
     } else if (server.state !== 'quarantined') {
@@ -3791,7 +3926,7 @@ export class GatewayStore {
     }
     server.fingerprint = serverFingerprint(liveTools);
     // The 200ms state debounce is not a durability boundary for quarantine.
-    if (server.state === 'quarantined') {
+    if (quarantineChanged) {
       this.scheduleSave();
       this.persistence.flushSync();
     }
@@ -4368,10 +4503,22 @@ export class GatewayStore {
     return event;
   }
 
-  public getHostByIdOrName(hostIdOrName: string): HostProfile {
+  private findHost(hostIdOrName: string): HostProfile | undefined {
     const clean = hostIdOrName.trim().toLowerCase();
+    if (!clean || clean === 'unknown host') return undefined;
+    const aliases: Record<string, string> = {
+      'codex-cli': 'codex',
+      'codex cli': 'codex',
+      'claude-code': 'claude',
+      'claude code': 'claude',
+    };
+    const resolved = aliases[clean] ?? clean;
+    return this.hosts.find((h) => h.id.toLowerCase() === resolved || h.name.toLowerCase() === clean);
+  }
+
+  public getHostByIdOrName(hostIdOrName: string): HostProfile {
     return (
-      this.hosts.find((h) => h.id.toLowerCase() === clean || h.name.toLowerCase() === clean) ||
+      this.findHost(hostIdOrName) ||
       this.hosts.find((h) => h.id === 'codex') ||
       this.hosts[0]
     );
@@ -4380,24 +4527,42 @@ export class GatewayStore {
   public recordHostHeartbeat(
     hostIdOrName: string,
     opts?: { latencyMs?: number; sessionDelta?: number }
-  ): HostProfile {
-    const host = this.getHostByIdOrName(hostIdOrName);
-    host.online = true;
-    host.lastSeenAt = new Date().toISOString();
-    if (typeof opts?.latencyMs === 'number' && Number.isFinite(opts.latencyMs)) {
-      host.latencyMs = Math.max(1, Math.round(opts.latencyMs));
-    }
+  ): HostProfile | undefined {
+    const host = this.findHost(hostIdOrName);
+    if (!host) return undefined;
+    const prevOnline = host.online;
+    const prevLatency = host.latencyMs;
+    const prevSessions = host.activeSessions ?? 0;
     if (typeof opts?.sessionDelta === 'number') {
       host.activeSessions = Math.max(0, (host.activeSessions ?? 0) + opts.sessionDelta);
     }
-    this.emitEvent('host.heartbeat', {
-      hostId: host.id,
-      online: host.online,
-      latencyMs: host.latencyMs,
-      lastSeenAt: host.lastSeenAt,
-      activeSessions: host.activeSessions ?? 0,
-    });
-    return host;
+    if (opts?.sessionDelta !== undefined && opts.sessionDelta < 0) {
+      host.online = (host.activeSessions ?? 0) > 0;
+      if (!host.online) {
+        host.latencyMs = 0;
+      }
+    } else {
+      host.online = true;
+      host.lastSeenAt = new Date().toISOString();
+      if (typeof opts?.latencyMs === 'number' && Number.isFinite(opts.latencyMs)) {
+        host.latencyMs = Math.max(1, Math.round(opts.latencyMs));
+      }
+    }
+    const projected = this.projectHostForSnapshot(host);
+    if (
+      projected.online !== prevOnline ||
+      projected.latencyMs !== prevLatency ||
+      (host.activeSessions ?? 0) !== prevSessions
+    ) {
+      this.emitEvent('host.heartbeat', {
+        hostId: host.id,
+        online: projected.online,
+        latencyMs: projected.latencyMs,
+        lastSeenAt: host.lastSeenAt,
+        activeSessions: host.activeSessions ?? 0,
+      });
+    }
+    return projected;
   }
 
   private resolveVaultString(rawValue: string): { value: string; missingKeys: string[] } {

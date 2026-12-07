@@ -9,8 +9,8 @@ interface SyncVaultViewProps {
   state: GatewayStateSnapshot;
   onSetVaultKey: (key: string, value: string, serviceName?: string) => Promise<void>;
   onUpdateSyncConfig: (repo?: string, branch?: string, secretRef?: string) => Promise<void>;
-  onPull: () => Promise<void>;
-  onPush: (commitMessage?: string) => Promise<void>;
+  onPull: () => Promise<string | void>;
+  onPush: (commitMessage?: string) => Promise<string | void>;
   onNavigateVault: () => void;
   onToast: (msg: string) => void;
 }
@@ -35,7 +35,47 @@ export function SyncVaultView({
   const [repoInput, setRepoInput] = useState(state.sync.repo);
   const [branchInput, setBranchInput] = useState(state.sync.branch);
   const [busy, setBusy] = useState(false);
+  const [syncBusy, setSyncBusy] = useState<'pull' | 'push' | null>(null);
+  const [syncNotice, setSyncNotice] = useState<{ kind: 'ok' | 'bad'; text: string } | null>(null);
   const [infoTip, setInfoTip] = useState<{ title: string; body: string } | null>(null);
+
+  const handlePullClick = async () => {
+    setSyncBusy('pull');
+    setSyncNotice(null);
+    try {
+      const msg = await onPull();
+      setSyncNotice({
+        kind: 'ok',
+        text: msg || `已从 ${state.sync.repo} (${state.sync.branch}) 拉取远端同步清单与锁文件。`,
+      });
+    } catch (err) {
+      setSyncNotice({
+        kind: 'bad',
+        text: err instanceof Error ? err.message : '从 GitHub 拉取失败。',
+      });
+    } finally {
+      setSyncBusy(null);
+    }
+  };
+
+  const handlePushClick = async () => {
+    setSyncBusy('push');
+    setSyncNotice(null);
+    try {
+      const msg = await onPush(commitMsg);
+      setSyncNotice({
+        kind: 'ok',
+        text: msg || `已推送到 ${state.sync.repo} (${state.sync.branch})。`,
+      });
+    } catch (err) {
+      setSyncNotice({
+        kind: 'bad',
+        text: err instanceof Error ? err.message : '推送失败。',
+      });
+    } finally {
+      setSyncBusy(null);
+    }
+  };
 
   const handleExportManifest = () => {
     const filename = gitTab === 'lock' ? 'toolbox.lock.json' : 'toolbox.manifest.json';
@@ -197,30 +237,55 @@ export function SyncVaultView({
               </div>
             </div>
             <div className="box-f">
-              <button type="button" className="btn" onClick={onPull}>
+              <button
+                type="button"
+                className="btn"
+                disabled={syncBusy !== null}
+                title="从 GitHub 同步分支拉取 sync/toolbox.manifest.json 与 sync/toolbox.lock.json"
+                onClick={handlePullClick}
+              >
                 <ProtoIcon name="download" />
-                <span>从 GitHub 拉取</span>
+                <span>{syncBusy === 'pull' ? '拉取中…' : '从 GitHub 拉取'}</span>
               </button>
               <button
                 type="button"
                 className="btn pri"
-                disabled={!canPush}
+                disabled={!canPush || syncBusy !== null}
                 aria-describedby={!canPush && state.preflight.blockingReason ? 'pushWhy' : undefined}
-                onClick={() => onPush(commitMsg)}
+                onClick={handlePushClick}
               >
                 <ProtoIcon name="sync" />
                 <span>
-                  {state.sync.pushed ? '已推送' : `推送 ${state.sync.ahead} 处改动`}
+                  {syncBusy === 'push'
+                    ? '推送中…'
+                    : state.sync.pushed
+                    ? '已推送'
+                    : `推送 ${state.sync.ahead} 处改动`}
                 </span>
               </button>
-              {!state.sync.pushed && state.preflight.blockingReason && (
+              {syncNotice ? (
                 <span
-                  className="small muted"
-                  id="pushWhy"
-                  style={{ flexBasis: '100%', textAlign: 'right' }}
+                  className={`small ${syncNotice.kind === 'bad' ? 'bad' : 'ok'}`}
+                  role="status"
+                  style={{
+                    flexBasis: '100%',
+                    textAlign: 'right',
+                    color: syncNotice.kind === 'bad' ? 'var(--bad)' : 'var(--ok)',
+                  }}
                 >
-                  {state.preflight.blockingReason}
+                  {syncNotice.text}
                 </span>
+              ) : (
+                !state.sync.pushed &&
+                state.preflight.blockingReason && (
+                  <span
+                    className="small muted"
+                    id="pushWhy"
+                    style={{ flexBasis: '100%', textAlign: 'right' }}
+                  >
+                    {state.preflight.blockingReason}
+                  </span>
+                )
               )}
             </div>
           </section>

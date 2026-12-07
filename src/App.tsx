@@ -135,11 +135,16 @@ export default function App() {
   useEffect(() => {
     if (!isAuthenticated) return;
     const es = new EventSource('/api/v1/events');
+    let refreshTimer: number | undefined;
     const refresh = () => {
-      api
-        .getState()
-        .then(setState)
-        .catch(() => {});
+      if (refreshTimer !== undefined) window.clearTimeout(refreshTimer);
+      refreshTimer = window.setTimeout(() => {
+        refreshTimer = undefined;
+        api
+          .getState()
+          .then(setState)
+          .catch(() => {});
+      }, 150);
     };
     const eventNames = [
       'quarantine.detected',
@@ -172,7 +177,10 @@ export default function App() {
       'settings.changed',
     ];
     eventNames.forEach((ev) => es.addEventListener(ev, refresh));
-    return () => es.close();
+    return () => {
+      if (refreshTimer !== undefined) window.clearTimeout(refreshTimer);
+      es.close();
+    };
   }, [isAuthenticated]);
 
   const navigate = (next: ViewId) => {
@@ -600,19 +608,47 @@ export default function App() {
     }
   };
 
+  const formatSyncError = (err: unknown, fallback: string) => {
+    const raw = err instanceof Error ? err.message : fallback;
+    const missingMatch = raw.match(/Vault secret ([A-Z0-9_]+) is missing/i);
+    if (missingMatch) {
+      return `缺少同步密钥 ${missingMatch[1]}，请先在右侧「GitHub 同步密钥」填写`;
+    }
+    const notFoundMatch = raw.match(/GitHub sync file not found:\s*(.+)/i);
+    if (notFoundMatch) {
+      return `远端分支尚无 ${notFoundMatch[1]}，请先推送一次或检查仓库与分支`;
+    }
+    if (/cannot target main/i.test(raw)) {
+      return 'GitHub 同步不能直接面向 main 分支，请使用专用同步分支';
+    }
+    return raw || fallback;
+  };
+
   const handlePull = async () => {
-    const res = await api.pullGitHub();
-    setState(res.data);
-    showToast(res.message || '已是最新：GitHub 上没有新的改动');
+    try {
+      const res = await api.pullGitHub();
+      setState(res.data);
+      const msg = res.message || `已从 GitHub ${res.data.sync.branch} 分支拉取同步清单与锁文件`;
+      showToast(msg);
+      return msg;
+    } catch (err) {
+      const msg = formatSyncError(err, '从 GitHub 拉取失败');
+      showToast(msg);
+      throw new Error(msg);
+    }
   };
 
   const handlePush = async (commitMessage?: string) => {
     try {
       const next = await api.pushGitHub(commitMessage);
       setState(next);
-      showToast(`已推送到 ${next.sync.repo} · ${next.sync.branch}`);
+      const msg = `已推送到 ${next.sync.repo} · ${next.sync.branch}`;
+      showToast(msg);
+      return msg;
     } catch (err) {
-      showToast(err instanceof Error ? err.message : '推送被安全门禁拦截');
+      const msg = formatSyncError(err, '推送被安全门禁拦截');
+      showToast(msg);
+      throw new Error(msg);
     }
   };
 
@@ -770,7 +806,7 @@ export default function App() {
                 <div key={h.id} className="host-row">
                   <ProtoIcon name="dot" className={h.online ? '' : 'off'} />
                   <span className="od-truncate">{h.name}</span>
-                  <span className="mono small muted">{h.online ? `${h.latencyMs}ms` : '离线'}</span>
+                  <span className="mono small muted">{h.online ? (h.latencyMs > 0 ? `${h.latencyMs}ms` : '在线') : '离线'}</span>
                 </div>
               ))}
               <p className="side-note">绿点表示在线，数字是响应速度，越小越快。</p>
