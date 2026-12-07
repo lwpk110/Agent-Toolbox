@@ -3,10 +3,17 @@
   "gateway": {
     "exposureStrategy": "hybrid-lazy",
     "secretRefs": [
+      "vault://GITHUB_PERSONAL_TOKEN",
       "vault://GITHUB_SYNC_PAT"
     ]
   },
   "hosts": {
+    "antigravity": {
+      "scope": "full"
+    },
+    "claude": {
+      "scope": "full"
+    },
     "codex": {
       "scope": "audit"
     },
@@ -14,6 +21,19 @@
       "scope": "audit"
     }
   },
-  "mountedSkills": [],
-  "servers": []
+  "mountedSkills": [
+    "prototype-to-production"
+  ],
+  "servers": [
+    {
+      "id": "douyin-mcp",
+      "protocol": "stdio",
+      "pinnedTools": []
+    },
+    {
+      "id": "io-github-github-github-mcp-server",
+      "protocol": "http",
+      "pinnedTools": []
+    }
+  ]
 }
