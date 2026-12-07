@@ -40,11 +40,21 @@ function gatewayHeaders() {
   const directory = process.env.TOOLBOX_DATA_FILE
     ? path.dirname(path.resolve(process.env.TOOLBOX_DATA_FILE))
     : path.join(WORKSPACE_ROOT, 'data');
+  let fileToken = '';
+  try {
+    const tokenPath = path.join(directory, 'mcp-token');
+    if (fs.existsSync(tokenPath)) {
+      fileToken = fs.readFileSync(tokenPath, 'utf8').trim();
+    }
+  } catch {
+    fileToken = '';
+  }
   const token =
     process.env.TOOLBOX_MCP_TOKEN ||
+    (process.env.TOOLBOX_DATA_FILE ? fileToken : '') ||
     readTokenFromDotEnv() ||
-    fs.readFileSync(path.join(directory, 'mcp-token'), 'utf8').trim();
-  return { Authorization: `Bearer ${token}` };
+    fileToken;
+  return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
 function getFlagValue(args, flag) {
@@ -146,6 +156,10 @@ async function ensureGatewayBaseUrl(options) {
     }
   }
 
+  if (options.spawn === false) {
+    return null;
+  }
+
   // Spawn local daemon when none is running
   const serverTs = path.resolve(WORKSPACE_ROOT, 'server.ts');
   if (!fs.existsSync(serverTs)) {
@@ -191,7 +205,12 @@ async function main() {
   const port = Number(getFlagValue(args, '--port') || process.env.PORT || 3000);
   const explicitUrl = getFlagValue(args, '--url');
   const baseUrl = await ensureGatewayBaseUrl({ port, explicitUrl });
-  await runStdioBridge({ baseUrl, host, credentials: gatewayHeaders });
+  await runStdioBridge({
+    baseUrl,
+    resolveBaseUrl: (opts) => ensureGatewayBaseUrl({ port, explicitUrl, ...opts }),
+    host,
+    credentials: gatewayHeaders,
+  });
 }
 main().catch((err) => {
   process.stderr.write(`[agent-toolbox stdio-proxy] ${err instanceof Error ? err.message : String(err)}\n`);
