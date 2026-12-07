@@ -61,6 +61,7 @@ export function KnowledgeView({
   const [searching, setSearching] = useState(false);
   const [poolTab, setPoolTab] = useState<'memory' | 'docs'>('memory');
   const [memHostFilter, setMemHostFilter] = useState<string>('all');
+  const [memScopeFilter, setMemScopeFilter] = useState<'all' | 'global' | 'project'>('all');
   const [rebuilding, setRebuilding] = useState(false);
   const [infoTip, setInfoTip] = useState<{ title: string; body: string } | null>(null);
 
@@ -97,9 +98,12 @@ export function KnowledgeView({
   );
 
   const filteredMemories = useMemo(() => {
-    if (memHostFilter === 'all') return state.memories;
-    return state.memories.filter((m) => m.host === memHostFilter);
-  }, [state.memories, memHostFilter]);
+    return state.memories.filter((m) => {
+      if (memHostFilter !== 'all' && m.host !== memHostFilter) return false;
+      if (memScopeFilter !== 'all' && m.scope !== memScopeFilter) return false;
+      return true;
+    });
+  }, [state.memories, memHostFilter, memScopeFilter]);
 
   const memoryHosts = useMemo(() => {
     const set = new Set(state.memories.map((m) => m.host));
@@ -356,30 +360,18 @@ export function KnowledgeView({
                 </div>
               ) : searchResult ? (
                 <div className="od-stack" style={{ '--od-gap': '16px' } as CSSProperties}>
-                  <div className="res-group">
-                    <h3>
-                      RAG 文档命中<span className="en">RAG</span>
-                      <span className="count">{searchResult.docs.length} 条</span>
-                    </h3>
-                    {searchResult.docs.length === 0 ? (
-                      <p className="muted small">没有找到相关文档切片。</p>
-                    ) : (
-                      searchResult.docs.map((d, i) => (
-                        <div key={`${d.filePath}-${i}`} className="res">
-                          {d.heading && (
-                            <div className="small" style={{ fontWeight: 600 }}>
-                              {d.heading}
-                            </div>
-                          )}
-                          <span>{d.excerpt}</span>
-                          <span className="meta">
-                            来源 <span className="mono">{d.filePath}</span> · 相关度 {d.score} ·{' '}
-                            {d.latencyMs}ms
-                          </span>
-                        </div>
-                      ))
-                    )}
-                  </div>
+                  <RagDocsGroup
+                    hits={searchResult.docs}
+                    onInspectFile={(filePath, docId) => {
+                      const matched = state.docs.find(
+                        (doc) => (docId && doc.id === docId) || doc.filePath === filePath,
+                      );
+                      if (matched) openDocInspector(matched);
+                    }}
+                    hasDoc={(filePath, docId) =>
+                      state.docs.some((doc) => (docId && doc.id === docId) || doc.filePath === filePath)
+                    }
+                  />
 
                   <div className="res-group">
                     <h3>
@@ -463,21 +455,42 @@ export function KnowledgeView({
                 value={poolTab}
                 onChange={setPoolTab}
               />
-              {poolTab === 'memory' && memoryHosts.length > 1 && (
-                <select
-                  aria-label="按宿主筛选 Memory"
-                  className="input"
-                  style={{ width: 'auto', height: '28px', fontSize: '12px', padding: '0 8px' }}
-                  value={memHostFilter}
-                  onChange={(e) => setMemHostFilter(e.target.value)}
-                >
-                  <option value="all">全部宿主</option>
-                  {memoryHosts.map((h) => (
-                    <option key={h} value={h}>
-                      {h}
-                    </option>
+              {poolTab === 'memory' && state.memories.length > 0 && (
+                <div className="od-row" style={{ '--od-gap': '6px', flexWrap: 'wrap' } as CSSProperties}>
+                  {(
+                    [
+                      ['all', `全部 ${state.memories.length}`],
+                      ['global', `全局 ${state.memories.filter((m) => m.scope !== 'project').length}`],
+                      ['project', `项目 ${state.memories.filter((m) => m.scope === 'project').length}`],
+                    ] as const
+                  ).map(([scopeKey, label]) => (
+                    <button
+                      key={scopeKey}
+                      type="button"
+                      className="chip-btn"
+                      aria-pressed={memScopeFilter === scopeKey}
+                      onClick={() => setMemScopeFilter(scopeKey)}
+                    >
+                      {label}
+                    </button>
                   ))}
-                </select>
+                  {memoryHosts.length > 1 && (
+                    <select
+                      aria-label="按宿主筛选 Memory"
+                      className="input"
+                      style={{ width: 'auto', height: '26px', fontSize: '12px', padding: '0 8px' }}
+                      value={memHostFilter}
+                      onChange={(e) => setMemHostFilter(e.target.value)}
+                    >
+                      <option value="all">全部宿主</option>
+                      {memoryHosts.map((h) => (
+                        <option key={h} value={h}>
+                          {h}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
               )}
               <span className="od-fill" />
               {poolTab === 'memory' && (
@@ -506,40 +519,12 @@ export function KnowledgeView({
                   <span>Agent 在对话中记下的经验会出现在这里。</span>
                 </div>
               ) : (
-                filteredMemories.map((m) => (
-                  <div key={m.id} className="list-row">
-                    <div className="od-fill">
-                      <div>{m.content}</div>
-                      <div
-                        className="od-row small muted"
-                        style={{ '--od-gap': '6px', marginTop: '4px', flexWrap: 'wrap' } as CSSProperties}
-                      >
-                        <span>
-                          {m.host} · {m.topic}
-                        </span>
-                        <span className={`tag${m.scope === 'project' ? ' info' : ''}`}>
-                          {m.scope === 'project' ? '项目级' : '全局共享'}
-                        </span>
-                      </div>
-                    </div>
-                    <div className="od-row" style={{ '--od-gap': '6px' } as CSSProperties}>
-                      <button
-                        type="button"
-                        className="btn sm"
-                        onClick={() => openEditMemory(m)}
-                      >
-                        <span>编辑</span>
-                      </button>
-                      <button
-                        type="button"
-                        className="btn sm danger"
-                        onClick={() => setDelMemTarget(m)}
-                      >
-                        <span>删除</span>
-                      </button>
-                    </div>
-                  </div>
-                ))
+                <CategorizedMemoryList
+                  memories={filteredMemories}
+                  showGroupHeaders={memScopeFilter === 'all'}
+                  onEdit={openEditMemory}
+                  onDelete={setDelMemTarget}
+                />
               )
             ) : state.docs.length === 0 ? (
               <div className="empty">
@@ -548,44 +533,7 @@ export function KnowledgeView({
                 <span>点击右上角「添加文档」上传本地文件或一键收录工作区 docs/。</span>
               </div>
             ) : (
-              state.docs.map((d) => (
-                <div
-                  key={d.id}
-                  className="list-row clickable"
-                  onClick={() => openDocInspector(d)}
-                  role="button"
-                  tabIndex={0}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      openDocInspector(d);
-                    }
-                  }}
-                >
-                  <div className="od-fill">
-                    <div className="od-row" style={{ '--od-gap': '6px', flexWrap: 'wrap' } as CSSProperties}>
-                      <span className="mono small" style={{ fontWeight: 600 }}>
-                        {d.filePath}
-                      </span>
-                      {d.sourceType && (
-                        <span className="tag">
-                          {d.sourceType === 'workspace'
-                            ? '工作区'
-                            : d.sourceType === 'upload'
-                            ? '本地上传'
-                            : d.sourceType === 'builtin'
-                            ? '内置'
-                            : '手动录入'}
-                        </span>
-                      )}
-                    </div>
-                    <div className="small muted od-truncate" style={{ marginTop: '2px' }}>
-                      {d.contentPreview}
-                    </div>
-                  </div>
-                  <span className="muted small od-nowrap mono">{d.chunkCount} 段</span>
-                </div>
-              ))
+              <GroupedDocsPool docs={state.docs} onInspectDoc={openDocInspector} />
             )}
           </div>
         </section>
@@ -974,5 +922,508 @@ export function KnowledgeView({
         <p>{infoTip?.body}</p>
       </ModalDialog>
     </>
+  );
+}
+
+interface RagHitCardItem {
+  docId?: string;
+  filePath: string;
+  heading?: string;
+  excerpt: string;
+  score: string | number;
+  latencyMs: number;
+}
+
+interface DocPoolItem {
+  id: string;
+  filePath: string;
+  sourceType?: string;
+  contentPreview: string;
+  chunkCount: number;
+}
+
+const DOC_SOURCE_LABEL: Record<string, string> = {
+  workspace: '工作区',
+  upload: '本地上传',
+  builtin: '内置',
+  manual: '手动录入',
+};
+
+/**
+ * Strip raw Markdown tables, ASCII wireframes, and inline markup into a compact, readable excerpt.
+ */
+function formatDocSnippet(raw: string, maxLen = 220): string {
+  if (!raw) return '';
+  const cleaned = raw
+    .replace(/\r\n/g, '\n')
+    .replace(/^```[^\n]*$/gm, ' ')
+    .replace(/^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{0,}:?\s*\|?\s*$/gm, ' ')
+    .replace(/^\s*[─━═\-_+|=┌┐└┘├┤┬┴┼│┃╔╗╚╝╠╣╦╩╬\s]{4,}\s*$/gm, ' ')
+    .replace(/[┌┐└┘├┤┬┴┼─━═│┃╔╗╚╝╠╣╦╩╬]+/g, ' ')
+    .replace(/[-_]{3,}/g, ' ')
+    .replace(/^\s{0,3}#{1,6}\s+/gm, '')
+    .replace(/^\s*>\s?/gm, '')
+    .replace(/^\s*[-*+]\s+/gm, '')
+    .replace(/^\s*\d+\.\s+/gm, '')
+    .replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]+(?:\s+"[^"]*")?\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)\n]*$/g, '$1')
+    .replace(/`([^`]*)`/g, '$1')
+    .replace(/`/g, '')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/__([^_]+)__/g, '$1')
+    .replace(/\*\*/g, '')
+    .replace(/~~([^~]+)~~/g, '$1')
+    .replace(/^\s*\|\s*|\s*\|\s*$/gm, ' ')
+    .replace(/\s*\|\s*/g, ' · ')
+    .replace(/(?:\s*·\s*){2,}/g, ' · ')
+    .replace(/\s+/g, ' ')
+    .replace(/^[\s·,]+|[\s·,]+$/g, '')
+    .trim();
+
+  const text = cleaned || raw.replace(/\s+/g, ' ').trim();
+  if (text.length <= maxLen) return text;
+  return `${text.slice(0, maxLen).trimEnd()}…`;
+}
+
+function getDocDirAndName(filePath: string): { dir: string; fileName: string } {
+  const normalized = filePath.replace(/\\/g, '/').replace(/^\/+/, '');
+  const parts = normalized.split('/').filter(Boolean);
+  if (parts.length <= 1) {
+    return { dir: '工作区根目录', fileName: normalized || filePath };
+  }
+  const fileName = parts[parts.length - 1];
+  const dirParts = parts.slice(0, parts.length - 1);
+  const groupDir = dirParts.length > 2 ? dirParts.slice(0, 2).join('/') : dirParts.join('/');
+  return { dir: groupDir, fileName };
+}
+
+function RagDocsGroup({
+  hits,
+  onInspectFile,
+  hasDoc,
+}: {
+  hits: RagHitCardItem[];
+  onInspectFile: (filePath: string, docId?: string) => void;
+  hasDoc: (filePath: string, docId?: string) => boolean;
+}) {
+  const [expandedMap, setExpandedMap] = useState<Record<string, boolean>>({});
+
+  return (
+    <div className="res-group">
+      <h3>
+        RAG 文档命中<span className="en">RAG</span>
+        <span className="count">{hits.length} 条</span>
+      </h3>
+      {hits.length === 0 ? (
+        <p className="muted small">没有找到相关文档切片。</p>
+      ) : (
+        hits.map((d, i) => {
+          const key = `${d.filePath}-${i}`;
+          const expanded = Boolean(expandedMap[key]);
+          const summary = formatDocSnippet(d.excerpt, 240);
+          const canInspect = hasDoc(d.filePath, d.docId);
+          const hasMoreDetail = d.excerpt.trim().length > summary.length || d.excerpt.includes('\n');
+          const scoreNum = Number(d.score);
+          const scoreClass = Number.isFinite(scoreNum) && scoreNum >= 0.8 ? 'tag ok' : 'tag info';
+
+          return (
+            <div key={key} className="res">
+              <div className="res-head">
+                <div className="res-title">
+                  <span className="muted mono" style={{ marginRight: '6px' }}>
+                    #{i + 1}
+                  </span>
+                  {d.heading || getDocDirAndName(d.filePath).fileName}
+                </div>
+                <div className="od-row od-nowrap" style={{ '--od-gap': '6px' } as CSSProperties}>
+                  <span className={`${scoreClass} mono`}>相关度 {d.score}</span>
+                  <span className="muted small mono">{d.latencyMs}ms</span>
+                </div>
+              </div>
+
+              <div className={expanded ? undefined : 'res-excerpt'}>{summary}</div>
+
+              {expanded && <pre className="res-raw">{d.excerpt}</pre>}
+
+              <div className="meta">
+                <span>
+                  来源{' '}
+                  {canInspect ? (
+                    <button
+                      type="button"
+                      className="res-link mono"
+                      onClick={() => onInspectFile(d.filePath, d.docId)}
+                    >
+                      {d.filePath}
+                    </button>
+                  ) : (
+                    <span className="mono">{d.filePath}</span>
+                  )}
+                </span>
+                <div className="od-row" style={{ '--od-gap': '10px' } as CSSProperties}>
+                  {hasMoreDetail && (
+                    <button
+                      type="button"
+                      className="res-link"
+                      onClick={() => setExpandedMap((prev) => ({ ...prev, [key]: !prev[key] }))}
+                    >
+                      {expanded ? '收起原文' : '展开原文'}
+                    </button>
+                  )}
+                  {canInspect && (
+                    <button
+                      type="button"
+                      className="res-link"
+                      onClick={() => onInspectFile(d.filePath, d.docId)}
+                    >
+                      查看文档 →
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          );
+        })
+      )}
+    </div>
+  );
+}
+
+function CategorizedMemoryList({
+  memories,
+  showGroupHeaders,
+  onEdit,
+  onDelete,
+}: {
+  memories: SharedMemory[];
+  showGroupHeaders: boolean;
+  onEdit: (m: SharedMemory) => void;
+  onDelete: (m: SharedMemory) => void;
+}) {
+  const groups = (
+    [
+      {
+        key: 'global' as const,
+        label: '全局共享经验',
+        items: memories.filter((m) => m.scope !== 'project'),
+      },
+      {
+        key: 'project' as const,
+        label: '当前项目经验',
+        items: memories.filter((m) => m.scope === 'project'),
+      },
+    ] as const
+  ).filter((g) => g.items.length > 0);
+
+  const renderRow = (m: SharedMemory) => (
+    <div key={m.id} className="list-row">
+      <div className="od-fill">
+        <div>{m.content}</div>
+        <div
+          className="od-row small muted"
+          style={{ '--od-gap': '6px', marginTop: '4px', flexWrap: 'wrap' } as CSSProperties}
+        >
+          <span>
+            {m.host} · {m.topic}
+          </span>
+          <span className={`tag${m.scope === 'project' ? ' info' : ''}`}>
+            {m.scope === 'project' ? '项目级' : '全局共享'}
+          </span>
+        </div>
+      </div>
+      <div className="od-row" style={{ '--od-gap': '6px' } as CSSProperties}>
+        <button type="button" className="btn sm" onClick={() => onEdit(m)}>
+          <span>编辑</span>
+        </button>
+        <button type="button" className="btn sm danger" onClick={() => onDelete(m)}>
+          <span>删除</span>
+        </button>
+      </div>
+    </div>
+  );
+
+  if (!showGroupHeaders || groups.length <= 1) {
+    return <div className="k-doc-scroll">{memories.map(renderRow)}</div>;
+  }
+
+  return (
+    <div className="k-doc-scroll">
+      {groups.map((grp) => (
+        <div key={grp.key} className="skill-group">
+          <div className="skill-group-h">
+            <span className="small" style={{ fontWeight: 700 }}>
+              {grp.label}
+            </span>
+            <span className="tag mono">{grp.items.length} 条</span>
+          </div>
+          {grp.items.map(renderRow)}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+type DocTreeNode<T extends DocPoolItem> =
+  | {
+      kind: 'dir';
+      name: string;
+      path: string;
+      docCount: number;
+      children: DocTreeNode<T>[];
+    }
+  | {
+      kind: 'file';
+      name: string;
+      doc: T;
+    };
+
+function buildDocPathTree<T extends DocPoolItem>(
+  docs: T[]
+): { nodes: DocTreeNode<T>[]; allDirPaths: string[] } {
+  interface MutableDir {
+    name: string;
+    path: string;
+    dirs: Map<string, MutableDir>;
+    files: Array<{ name: string; doc: T }>;
+  }
+
+  const root: MutableDir = { name: '', path: '', dirs: new Map(), files: [] };
+
+  for (const d of docs) {
+    const normalized = d.filePath.replace(/\\/g, '/').replace(/^\/+/, '');
+    const parts = normalized.split('/').filter(Boolean);
+    const fileName = parts[parts.length - 1] || d.filePath;
+    let cur = root;
+    let prefix = '';
+    for (let i = 0; i < parts.length - 1; i += 1) {
+      const seg = parts[i];
+      prefix = prefix ? `${prefix}/${seg}` : seg;
+      let next = cur.dirs.get(seg);
+      if (!next) {
+        next = { name: seg, path: prefix, dirs: new Map(), files: [] };
+        cur.dirs.set(seg, next);
+      }
+      cur = next;
+    }
+    cur.files.push({ name: fileName, doc: d });
+  }
+
+  const allDirPaths: string[] = [];
+
+  const toNodes = (dir: MutableDir): { nodes: DocTreeNode<T>[]; count: number } => {
+    const dirEntries = Array.from(dir.dirs.values()).sort((a, b) => a.name.localeCompare(b.name));
+    const fileEntries = [...dir.files].sort((a, b) => a.name.localeCompare(b.name));
+    const nodes: DocTreeNode<T>[] = [];
+    let count = fileEntries.length;
+
+    for (const sub of dirEntries) {
+      allDirPaths.push(sub.path);
+      const built = toNodes(sub);
+      count += built.count;
+      nodes.push({
+        kind: 'dir',
+        name: sub.name,
+        path: sub.path,
+        docCount: built.count,
+        children: built.nodes,
+      });
+    }
+
+    for (const f of fileEntries) {
+      nodes.push({ kind: 'file', name: f.name, doc: f.doc });
+    }
+
+    return { nodes, count };
+  };
+
+  return { nodes: toNodes(root).nodes, allDirPaths };
+}
+
+function GroupedDocsPool<T extends DocPoolItem>({
+  docs,
+  onInspectDoc,
+}: {
+  docs: T[];
+  onInspectDoc: (doc: T) => void;
+}) {
+  const [docFilter, setDocFilter] = useState('');
+  const [sourceFilter, setSourceFilter] = useState<string>('ALL');
+  const [collapsedDirs, setCollapsedDirs] = useState<Record<string, boolean>>({});
+
+  const sourceCounts = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const d of docs) {
+      const key = d.sourceType || 'manual';
+      counts[key] = (counts[key] || 0) + 1;
+    }
+    return counts;
+  }, [docs]);
+
+  const sourceKeys = useMemo(
+    () => (['workspace', 'upload', 'manual', 'builtin'] as const).filter((k) => (sourceCounts[k] || 0) > 0),
+    [sourceCounts]
+  );
+
+  const needle = docFilter.trim().toLowerCase();
+  const filteredDocs = useMemo(
+    () =>
+      docs.filter((d) => {
+        const src = d.sourceType || 'manual';
+        if (sourceFilter !== 'ALL' && src !== sourceFilter) return false;
+        if (!needle) return true;
+        return (
+          d.filePath.toLowerCase().includes(needle) ||
+          d.contentPreview.toLowerCase().includes(needle)
+        );
+      }),
+    [docs, sourceFilter, needle]
+  );
+
+  const { nodes: treeNodes, allDirPaths } = useMemo(
+    () => buildDocPathTree(filteredDocs),
+    [filteredDocs]
+  );
+
+  const allCollapsed = allDirPaths.length > 0 && allDirPaths.every((p) => collapsedDirs[p]);
+
+  const toggleAllDirs = () => {
+    if (allCollapsed) {
+      setCollapsedDirs({});
+      return;
+    }
+    const next: Record<string, boolean> = {};
+    for (const p of allDirPaths) next[p] = true;
+    setCollapsedDirs(next);
+  };
+
+  const renderTreeNodes = (nodes: DocTreeNode<T>[], depth: number) =>
+    nodes.map((node) => {
+      if (node.kind === 'dir') {
+        const isOpen = needle ? true : !collapsedDirs[node.path];
+        return (
+          <div key={`dir:${node.path}`}>
+            <button
+              type="button"
+              className="tree-row dir"
+              aria-expanded={isOpen}
+              style={{ paddingLeft: `${depth * 14 + 10}px` }}
+              onClick={() =>
+                setCollapsedDirs((prev) => ({ ...prev, [node.path]: !prev[node.path] }))
+              }
+            >
+              <ProtoIcon name="chev" className={`tree-chev${isOpen ? ' open' : ''}`} />
+              <ProtoIcon name={isOpen ? 'folderOpen' : 'folder'} className="tree-folder-ic" />
+              <span className="mono od-truncate od-fill">{node.name}/</span>
+              <span className="small muted mono">{node.docCount} 篇</span>
+            </button>
+            {isOpen && (
+              <div
+                className="tree-children"
+                style={{ '--tree-depth': depth + 1 } as CSSProperties}
+              >
+                {renderTreeNodes(node.children, depth + 1)}
+              </div>
+            )}
+          </div>
+        );
+      }
+
+      const d = node.doc;
+      const preview = formatDocSnippet(d.contentPreview, 100);
+      const src = d.sourceType || 'manual';
+
+      return (
+        <button
+          key={d.id}
+          type="button"
+          className="k-doc-leaf"
+          style={{ paddingLeft: `${depth * 14 + 26}px` }}
+          title={d.filePath}
+          onClick={() => onInspectDoc(d)}
+        >
+          <ProtoIcon name="file" />
+          <div className="od-fill" style={{ minWidth: 0 }}>
+            <div className="od-row" style={{ '--od-gap': '6px', flexWrap: 'wrap' } as CSSProperties}>
+              <span className="mono small" style={{ fontWeight: 600 }}>
+                {node.name}
+              </span>
+              {sourceFilter === 'ALL' && sourceKeys.length > 1 && (
+                <span className="tag">{DOC_SOURCE_LABEL[src] || '手动录入'}</span>
+              )}
+            </div>
+            {preview && (
+              <div className="small muted od-truncate" style={{ marginTop: '2px' }}>
+                {preview}
+              </div>
+            )}
+          </div>
+          <span className="muted small od-nowrap mono" style={{ paddingTop: '1px' }}>
+            {d.chunkCount} 段
+          </span>
+        </button>
+      );
+    });
+
+  return (
+    <div>
+      <div className="k-doc-toolbar">
+        <div className="od-row" style={{ '--od-gap': '6px' } as CSSProperties}>
+          <input
+            type="search"
+            className="input"
+            aria-label="过滤知识库文档"
+            placeholder="过滤文档路径或内容…"
+            value={docFilter}
+            onChange={(e) => setDocFilter(e.target.value)}
+            style={{ height: '30px', fontSize: '13px' }}
+          />
+          {allDirPaths.length > 0 && !needle && (
+            <button
+              type="button"
+              className="btn sm od-nowrap"
+              onClick={toggleAllDirs}
+              title={allCollapsed ? '展开全部目录' : '折叠全部目录'}
+            >
+              <span>{allCollapsed ? '全部展开' : '全部折叠'}</span>
+            </button>
+          )}
+        </div>
+
+        {sourceKeys.length > 1 && (
+          <div className="od-cluster" role="group" aria-label="文档来源分类" style={{ '--od-gap': '6px' } as CSSProperties}>
+            <button
+              type="button"
+              className="chip-btn"
+              aria-pressed={sourceFilter === 'ALL'}
+              onClick={() => setSourceFilter('ALL')}
+            >
+              全部 {docs.length}
+            </button>
+            {sourceKeys.map((key) => (
+              <button
+                key={key}
+                type="button"
+                className="chip-btn"
+                aria-pressed={sourceFilter === key}
+                onClick={() => setSourceFilter((prev) => (prev === key ? 'ALL' : key))}
+              >
+                {DOC_SOURCE_LABEL[key] || key} {sourceCounts[key]}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {filteredDocs.length === 0 ? (
+        <div className="empty">
+          <ProtoIcon name="inbox" />
+          <b>没有匹配的文档</b>
+          <span>尝试清空搜索条件或切换来源分类。</span>
+        </div>
+      ) : (
+        <div className="k-doc-scroll skill-tree-body">{renderTreeNodes(treeNodes, 0)}</div>
+      )}
+    </div>
   );
 }

@@ -5,7 +5,10 @@ import type {
   GatewayStateSnapshot,
   VisibilitySettings,
   HostScope,
+  McpServerSourceType,
   MiddlewareId,
+  RemoteSkillScanResult,
+  SkillHostOrigin,
   SkillSourceType,
   TransportProtocol,
   TrinitySearchResult,
@@ -39,7 +42,7 @@ async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
 
 export const api = {
   previewImport: (payload: { material?: string; repoUrl?: string; registryEntry?: unknown; allowPrivateNetwork?: boolean }) =>
-    requestJson<{ ok: true; data: { confirmationId: string; preview: any } }>('/api/v1/import-assistant/preview', {
+    requestJson<{ ok: true; data: { confirmationId: string | null; preview: any } }>('/api/v1/import-assistant/preview', {
       method: 'POST',
       body: JSON.stringify(payload),
     }).then((r) => r.data),
@@ -49,6 +52,7 @@ export const api = {
       trustedCommand?: boolean;
       allowCustomCommand?: boolean;
       selectedOptionalEnvKeys?: string[];
+      overwrite?: boolean;
     } = {}
   ) =>
     requestJson<{ ok: true; data: GatewayStateSnapshot }>(
@@ -122,6 +126,9 @@ export const api = {
     allowPrivateNetwork?: boolean;
     trustedCommand?: boolean;
     allowCustomCommand?: boolean;
+    sourceType?: McpServerSourceType;
+    sourceLabel?: string;
+    sourceGroup?: string;
   }) =>
     requestJson<{ ok: true; data: GatewayStateSnapshot }>('/api/v1/servers', {
       method: 'POST',
@@ -141,12 +148,34 @@ export const api = {
       allowPrivateNetwork?: boolean;
       trustedCommand?: boolean;
       allowCustomCommand?: boolean;
+      sourceType?: McpServerSourceType;
+      sourceLabel?: string;
+      sourceGroup?: string;
     }
   ) =>
     requestJson<{ ok: true; data: GatewayStateSnapshot }>(`/api/v1/servers/${encodeURIComponent(serverId)}`, {
       method: 'PATCH',
       body: JSON.stringify(patch),
     }).then((r) => r.data),
+
+  batchServers: (payload: {
+    serverIds: string[];
+    action: 'enable' | 'disable' | 'set-tools-mode' | 'update-meta' | 'delete';
+    mode?: ExposureMode;
+    sourceType?: McpServerSourceType;
+    sourceLabel?: string;
+    sourceGroup?: string;
+  }) =>
+    requestJson<{ ok: true; affectedCount?: number; data: GatewayStateSnapshot }>('/api/v1/servers/batch', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  batchTools: (payload: { toolNames: string[]; mode?: ExposureMode; hitl?: boolean }) =>
+    requestJson<{ ok: true; affectedCount?: number; data: GatewayStateSnapshot }>('/api/v1/tools/batch', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
   deleteServer: (serverId: string) =>
     requestJson<{ ok: true; data: GatewayStateSnapshot }>(`/api/v1/servers/${encodeURIComponent(serverId)}`, {
@@ -220,6 +249,7 @@ export const api = {
     files?: Array<{ path: string; content: string }>;
     sourceType?: SkillSourceType;
     sourcePath?: string;
+    overwrite?: boolean;
   }) =>
     requestJson<{ ok: true; skillId?: string; data: GatewayStateSnapshot }>('/api/v1/skills', {
       method: 'POST',
@@ -230,6 +260,13 @@ export const api = {
     requestJson<{ ok: true; data: WorkspaceSkillCandidate[] }>('/api/v1/skills/workspace-candidates').then(
       (r) => r.data
     ),
+
+  getLocalSkillCandidates: (origins?: SkillHostOrigin[]) => {
+    const q = origins?.length ? `?origins=${encodeURIComponent(origins.join(','))}` : '';
+    return requestJson<{ ok: true; data: WorkspaceSkillCandidate[] }>(`/api/v1/skills/local-candidates${q}`).then(
+      (r) => r.data
+    );
+  },
 
   importWorkspaceSkillDir: (payload: {
     relativeDir: string;
@@ -244,6 +281,81 @@ export const api = {
         body: JSON.stringify(payload),
       }
     ),
+
+  importLocalSkills: (payload: {
+    items: Array<{ origin: SkillHostOrigin; relativeDir: string; id?: string; overwrite?: boolean }>;
+    overwrite?: boolean;
+  }) =>
+    requestJson<{
+      ok: true;
+      importedIds?: string[];
+      skipped?: Array<{ id: string; reason: string }>;
+      data: GatewayStateSnapshot;
+    }>('/api/v1/skills/import-local', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  scanRemoteSkills: (payload: { repoUrl: string; allowPrivateNetwork?: boolean }) =>
+    requestJson<{ ok: true; data: RemoteSkillScanResult }>('/api/v1/skills/remote-scan', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }).then((r) => r.data),
+
+  importRemoteSkills: (payload: {
+    repoUrl: string;
+    ref?: string;
+    subdirs: string[];
+    allowPrivateNetwork?: boolean;
+    overwrite?: boolean;
+  }) =>
+    requestJson<{
+      ok: true;
+      importedIds?: string[];
+      skipped?: Array<{ id: string; reason: string }>;
+      data: GatewayStateSnapshot;
+    }>('/api/v1/skills/import-remote', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  syncSkill: (skillId: string) =>
+    requestJson<{
+      ok: true;
+      skillId?: string;
+      updated?: boolean;
+      previousFingerprint?: string;
+      fingerprint?: string;
+      data: GatewayStateSnapshot;
+    }>(`/api/v1/skills/${encodeURIComponent(skillId)}/sync`, {
+      method: 'POST',
+    }),
+
+  batchSkills: (payload: {
+    skillIds: string[];
+    action: 'mount' | 'unmount' | 'update-meta' | 'delete' | 'sync';
+    host?: string;
+    patch?: {
+      sourceType?: SkillSourceType;
+      sourcePath?: string;
+      version?: string;
+      summary?: string;
+    };
+  }) =>
+    requestJson<{
+      ok: true;
+      affectedCount?: number;
+      skipped?: Array<{ id: string; reason: string }>;
+      data: GatewayStateSnapshot;
+    }>('/api/v1/skills/batch', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteSkill: (skillId: string) =>
+    requestJson<{ ok: true; data: GatewayStateSnapshot }>(`/api/v1/skills/${encodeURIComponent(skillId)}`, {
+      method: 'DELETE',
+    }).then((r) => r.data),
 
   upsertSkillFile: (skillId: string, path: string, content: string) =>
     requestJson<{ ok: true; data: GatewayStateSnapshot }>(

@@ -3,8 +3,10 @@ import type {
   ExposureMode,
   GatewayStateSnapshot,
   HostScope,
+  McpServerSourceType,
   MiddlewareId,
   MiddlewareRule,
+  SkillHostOrigin,
   SkillSourceType,
   TransportProtocol,
 } from './types/toolbox';
@@ -296,6 +298,9 @@ export default function App() {
     allowPrivateNetwork?: boolean;
     trustedCommand?: boolean;
     allowCustomCommand?: boolean;
+    sourceType?: McpServerSourceType;
+    sourceLabel?: string;
+    sourceGroup?: string;
   }) => {
     const next = await api.addServer(payload);
     setState(next);
@@ -323,6 +328,9 @@ export default function App() {
       allowPrivateNetwork?: boolean;
       trustedCommand?: boolean;
       allowCustomCommand?: boolean;
+      sourceType?: McpServerSourceType;
+      sourceLabel?: string;
+      sourceGroup?: string;
     }
   ) => {
     const next = await api.updateServer(serverId, patch);
@@ -332,6 +340,25 @@ export default function App() {
     } else {
       showToast(`已更新 MCP Server：${serverId}`);
     }
+  };
+
+  const handleBatchServers = async (payload: {
+    serverIds: string[];
+    action: 'enable' | 'disable' | 'set-tools-mode' | 'update-meta' | 'delete';
+    mode?: ExposureMode;
+    sourceType?: McpServerSourceType;
+    sourceLabel?: string;
+    sourceGroup?: string;
+  }) => {
+    const res = await api.batchServers(payload);
+    setState(res.data);
+    showToast(`已批量处理 ${res.affectedCount ?? payload.serverIds.length} 个 MCP Server`);
+  };
+
+  const handleBatchTools = async (payload: { toolNames: string[]; mode?: ExposureMode; hitl?: boolean }) => {
+    const res = await api.batchTools(payload);
+    setState(res.data);
+    showToast(`已批量更新 ${res.affectedCount ?? payload.toolNames.length} 个工具策略`);
   };
 
   const handleDeleteServer = async (serverId: string, serverName: string) => {
@@ -411,6 +438,66 @@ export default function App() {
     const importedId = res.skillId || payload.id || payload.relativeDir;
     showToast(`已从工作区导入 Skill：${importedId}`);
     return importedId;
+  };
+
+  const handleImportLocalSkills = async (payload: {
+    items: Array<{ origin: SkillHostOrigin; relativeDir: string; id?: string; overwrite?: boolean }>;
+    overwrite?: boolean;
+  }) => {
+    const res = await api.importLocalSkills(payload);
+    setState(res.data);
+    const importedIds = res.importedIds || [];
+    showToast(
+      importedIds.length > 1
+        ? `已批量导入 ${importedIds.length} 个本机 Skill 目录`
+        : `已导入 Skill：${importedIds[0] || ''}`
+    );
+    return importedIds;
+  };
+
+  const handleImportRemoteSkills = async (payload: {
+    repoUrl: string;
+    ref?: string;
+    subdirs: string[];
+    allowPrivateNetwork?: boolean;
+    overwrite?: boolean;
+  }) => {
+    const res = await api.importRemoteSkills(payload);
+    setState(res.data);
+    const importedIds = res.importedIds || [];
+    showToast(
+      importedIds.length > 1
+        ? `已从仓库导入 ${importedIds.length} 个 Skill 目录包`
+        : `已从仓库导入 Skill：${importedIds[0] || ''}`
+    );
+    return importedIds;
+  };
+
+  const handleSyncSkill = async (skillId: string) => {
+    const res = await api.syncSkill(skillId);
+    setState(res.data);
+    showToast(
+      res.updated
+        ? `已同步 ${skillId} 到最新版本并更新 SHA-256 指纹`
+        : `${skillId} 已是最新版本，无需变更`
+    );
+  };
+
+  const handleBatchSkills = async (payload: {
+    skillIds: string[];
+    action: 'mount' | 'unmount' | 'update-meta' | 'delete' | 'sync';
+    host?: string;
+    patch?: {
+      sourceType?: SkillSourceType;
+      sourcePath?: string;
+      version?: string;
+      summary?: string;
+    };
+  }) => {
+    const res = await api.batchSkills(payload);
+    setState(res.data);
+    const skipText = res.skipped?.length ? `（跳过 ${res.skipped.length} 个）` : '';
+    showToast(`已批量处理 ${res.affectedCount ?? payload.skillIds.length} 个 Skill${skipText}`);
   };
 
   const handleSaveSkillFile = async (skillId: string, filePath: string, content: string) => {
@@ -759,6 +846,8 @@ export default function App() {
               onImportMcpJson={handleImportMcpJson}
               onUpdateServer={handleUpdateServer}
               onDeleteServer={handleDeleteServer}
+              onBatchServers={handleBatchServers}
+              onBatchTools={handleBatchTools}
               onSetServerToolsMode={handleSetServerToolsMode}
               onPingServer={handlePingServer}
               onResolveHitl={handleResolveHitl}
@@ -782,6 +871,10 @@ export default function App() {
               onSaveMarkdown={handleSaveSkillMd}
               onCreateSkill={handleCreateSkill}
               onImportWorkspaceSkill={handleImportWorkspaceSkill}
+              onImportLocalSkills={handleImportLocalSkills}
+              onImportRemoteSkills={handleImportRemoteSkills}
+              onSyncSkill={handleSyncSkill}
+              onBatchSkills={handleBatchSkills}
               onSaveSkillFile={handleSaveSkillFile}
               onDeleteSkillFile={handleDeleteSkillFile}
             />
