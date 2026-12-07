@@ -3,6 +3,7 @@ import type {
   ExposureMode,
   GatewayStateSnapshot,
   McpServer,
+  McpServerSourceType,
   TransportProtocol,
 } from '../types/toolbox';
 import { api } from '../lib/api';
@@ -79,6 +80,9 @@ interface GatewayViewProps {
     allowPrivateNetwork?: boolean;
     trustedCommand?: boolean;
     allowCustomCommand?: boolean;
+    sourceType?: McpServerSourceType;
+    sourceLabel?: string;
+    sourceGroup?: string;
   }) => Promise<void>;
   onImportMcpJson: (
     rawJson: string,
@@ -98,14 +102,57 @@ interface GatewayViewProps {
       allowPrivateNetwork?: boolean;
       trustedCommand?: boolean;
       allowCustomCommand?: boolean;
+      sourceType?: McpServerSourceType;
+      sourceLabel?: string;
+      sourceGroup?: string;
     }
   ) => Promise<void>;
   onDeleteServer: (serverId: string, serverName: string) => Promise<void>;
+  onBatchServers: (payload: {
+    serverIds: string[];
+    action: 'enable' | 'disable' | 'set-tools-mode' | 'update-meta' | 'delete';
+    mode?: ExposureMode;
+    sourceType?: McpServerSourceType;
+    sourceLabel?: string;
+    sourceGroup?: string;
+  }) => Promise<void>;
+  onBatchTools: (payload: { toolNames: string[]; mode?: ExposureMode; hitl?: boolean }) => Promise<void>;
   onSetServerToolsMode: (serverId: string, mode: ExposureMode) => Promise<void>;
   onPingServer: (serverId: string, serverName: string) => Promise<void>;
   onResolveHitl: (approvalId: string, decision: 'approve' | 'reject') => Promise<void>;
   onSetVaultKey: (key: string, value: string, serviceName?: string) => Promise<void>;
   onNavigateVault: () => void;
+}
+
+type ServerCategoryKey = 'git-repo' | 'agent-host' | 'registry' | 'manual' | 'builtin';
+
+const SERVER_CATEGORY_META: Record<ServerCategoryKey, { label: string; short: string; order: number }> = {
+  'git-repo': { label: 'GitHub / 仓库导入', short: '仓库', order: 1 },
+  'agent-host': { label: 'Agent 宿主导入', short: 'Agent', order: 2 },
+  registry: { label: '官方目录 / MCPB', short: '目录', order: 3 },
+  manual: { label: '手动配置 / mcp.json', short: '手动', order: 4 },
+  builtin: { label: '内置演示 / 夹具', short: '内置', order: 5 },
+};
+
+function getServerCategory(s: McpServer): ServerCategoryKey {
+  if (s.sourceType === 'git-repo') return 'git-repo';
+  if (s.sourceType === 'agent-host') return 'agent-host';
+  if (s.sourceType === 'registry' || s.sourceType === 'mcpb') return 'registry';
+  if (s.sourceType === 'manual' || s.sourceType === 'json-import') return 'manual';
+  if (s.sourceType === 'builtin') return 'builtin';
+  if (s.origin === 'demo' || s.origin === 'fixture') return 'builtin';
+  return 'manual';
+}
+
+function getServerSubLabel(s: McpServer): string {
+  if (s.sourceGroup?.trim()) return s.sourceGroup.trim();
+  if (s.sourceLabel?.trim()) return s.sourceLabel.trim();
+  const cat = getServerCategory(s);
+  if (cat === 'builtin') return '内置示例服务';
+  if (cat === 'agent-host') return '宿主环境';
+  if (cat === 'git-repo') return '远程仓库';
+  if (cat === 'registry') return 'MCP Registry';
+  return '本地手动 / JSON';
 }
 
 export function GatewayView({
@@ -117,6 +164,8 @@ export function GatewayView({
   onImportMcpJson,
   onUpdateServer,
   onDeleteServer,
+  onBatchServers,
+  onBatchTools,
   onSetServerToolsMode,
   onPingServer,
   onResolveHitl,
@@ -142,6 +191,17 @@ export function GatewayView({
     finally { setInstructionsBusy(false); }
   }
   const [filter, setFilter] = useState<'all' | 'ok' | 'quarantined'>('all');
+  const [sourceFilter, setSourceFilter] = useState<'all' | ServerCategoryKey>('all');
+  const [groupBySource, setGroupBySource] = useState(true);
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+  const [selectedServerIds, setSelectedServerIds] = useState<string[]>([]);
+  const [selectedToolNames, setSelectedToolNames] = useState<string[]>([]);
+  const [batchBusy, setBatchBusy] = useState(false);
+  const [batchEditOpen, setBatchEditOpen] = useState(false);
+  const [batchDeleteOpen, setBatchDeleteOpen] = useState(false);
+  const [batchSourceType, setBatchSourceType] = useState<McpServerSourceType>('manual');
+  const [batchSourceLabel, setBatchSourceLabel] = useState('');
+  const [batchSourceGroup, setBatchSourceGroup] = useState('');
   const [query, setQuery] = useState('');
   const [expanded, setExpanded] = useState<Record<string, boolean>>({ github: true, scraper: true });
   const [serverSubTab, setServerSubTab] = useState<
@@ -182,6 +242,9 @@ export function GatewayView({
   const [srvAllowPrivate, setSrvAllowPrivate] = useState(false);
   const [srvTrustedCommand, setSrvTrustedCommand] = useState(false);
   const [srvAllowCustomCommand, setSrvAllowCustomCommand] = useState(false);
+  const [srvSourceType, setSrvSourceType] = useState<McpServerSourceType>('manual');
+  const [srvSourceLabel, setSrvSourceLabel] = useState('');
+  const [srvSourceGroup, setSrvSourceGroup] = useState('');
   const [formErr, setFormErr] = useState('');
 
   const quarantinedServers = state.servers.filter((s) => s.state === 'quarantined');
@@ -234,16 +297,180 @@ export function GatewayView({
     return state.servers.filter((s) => {
       if (filter === 'ok' && s.state !== 'ok') return false;
       if (filter === 'quarantined' && s.state !== 'quarantined') return false;
+      if (sourceFilter !== 'all' && getServerCategory(s) !== sourceFilter) return false;
       if (!q) return true;
       return (
         s.name.toLowerCase().includes(q) ||
         s.commandOrUrl.toLowerCase().includes(q) ||
+        (s.sourceLabel || '').toLowerCase().includes(q) ||
+        (s.sourceGroup || '').toLowerCase().includes(q) ||
         s.tools.some((t) => t.name.toLowerCase().includes(q) || t.description.toLowerCase().includes(q)) ||
         s.resources.some((r) => r.uri.toLowerCase().includes(q) || r.name.toLowerCase().includes(q)) ||
         s.prompts.some((p) => p.name.toLowerCase().includes(q) || p.description.toLowerCase().includes(q))
       );
     });
-  }, [state.servers, filter, query]);
+  }, [state.servers, filter, sourceFilter, query]);
+
+  const sourceCounts = useMemo(() => {
+    const countsByCat: Record<ServerCategoryKey, number> = {
+      'git-repo': 0,
+      'agent-host': 0,
+      registry: 0,
+      manual: 0,
+      builtin: 0,
+    };
+    for (const s of state.servers) {
+      countsByCat[getServerCategory(s)] += 1;
+    }
+    return countsByCat;
+  }, [state.servers]);
+
+  const groupedServerTree = useMemo(() => {
+    const catMap = new Map<
+      ServerCategoryKey,
+      {
+        category: ServerCategoryKey;
+        categoryLabel: string;
+        order: number;
+        subMap: Map<
+          string,
+          {
+            key: string;
+            subLabel: string;
+            servers: McpServer[];
+            linkedSkillIds: string[];
+          }
+        >;
+      }
+    >();
+
+    for (const s of filteredServers) {
+      const cat = getServerCategory(s);
+      const subLabel = getServerSubLabel(s);
+      const subKey = `${cat}::${subLabel}`;
+      let catNode = catMap.get(cat);
+      if (!catNode) {
+        catNode = {
+          category: cat,
+          categoryLabel: SERVER_CATEGORY_META[cat].label,
+          order: SERVER_CATEGORY_META[cat].order,
+          subMap: new Map(),
+        };
+        catMap.set(cat, catNode);
+      }
+      let subNode = catNode.subMap.get(subKey);
+      if (!subNode) {
+        subNode = { key: subKey, subLabel, servers: [], linkedSkillIds: [] };
+        catNode.subMap.set(subKey, subNode);
+      }
+      subNode.servers.push(s);
+    }
+
+    for (const catNode of catMap.values()) {
+      for (const subNode of catNode.subMap.values()) {
+        const related = new Set<string>();
+        for (const sk of state.skills) {
+          if (
+            catNode.category === 'git-repo' &&
+            sk.remoteSource?.repo &&
+            subNode.subLabel.includes(sk.remoteSource.repo)
+          ) {
+            related.add(sk.id);
+          } else if (
+            catNode.category === 'agent-host' &&
+            (sk.mountedBy === subNode.subLabel ||
+              (subNode.subLabel.toLowerCase().includes('codex') && sk.hostSource?.origin.includes('codex')) ||
+              (subNode.subLabel.toLowerCase().includes('claude') && sk.hostSource?.origin.includes('claude')))
+          ) {
+            related.add(sk.id);
+          } else if (
+            subNode.servers.some(
+              (srv) => sk.id.includes(srv.id) || srv.id.includes(sk.id.split('-')[0] || '')
+            )
+          ) {
+            related.add(sk.id);
+          }
+        }
+        subNode.linkedSkillIds = Array.from(related).slice(0, 4);
+      }
+    }
+
+    return Array.from(catMap.values())
+      .sort((a, b) => a.order - b.order)
+      .map((catNode) => {
+        const subGroups = Array.from(catNode.subMap.values()).sort((a, b) =>
+          a.subLabel.localeCompare(b.subLabel)
+        );
+        const allServers = subGroups.flatMap((sg) => sg.servers);
+        const allLinkedSkills = Array.from(
+          new Set(subGroups.flatMap((sg) => sg.linkedSkillIds))
+        ).slice(0, 4);
+        return {
+          key: `cat:${catNode.category}`,
+          category: catNode.category,
+          categoryLabel: catNode.categoryLabel,
+          subGroups,
+          allServers,
+          allLinkedSkills,
+        };
+      });
+  }, [filteredServers, state.skills]);
+
+  const visibleServerIds = useMemo(() => filteredServers.map((s) => s.id), [filteredServers]);
+  const selectedVisibleServers = useMemo(
+    () => selectedServerIds.filter((id) => visibleServerIds.includes(id)),
+    [selectedServerIds, visibleServerIds]
+  );
+
+  const toggleSelectServer = (id: string) => {
+    setSelectedServerIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+    );
+  };
+
+  const toggleSelectGroup = (ids: string[]) => {
+    const allSelected = ids.length > 0 && ids.every((id) => selectedServerIds.includes(id));
+    setSelectedServerIds((prev) =>
+      allSelected
+        ? prev.filter((id) => !ids.includes(id))
+        : Array.from(new Set([...prev, ...ids]))
+    );
+  };
+
+  const toggleSelectTool = (toolName: string) => {
+    setSelectedToolNames((prev) =>
+      prev.includes(toolName) ? prev.filter((t) => t !== toolName) : [...prev, toolName]
+    );
+  };
+
+  const runBatchServerAction = async (
+    action: 'enable' | 'disable' | 'set-tools-mode' | 'delete',
+    mode?: ExposureMode
+  ) => {
+    if (selectedVisibleServers.length === 0) return;
+    setBatchBusy(true);
+    try {
+      await onBatchServers({ serverIds: selectedVisibleServers, action, mode });
+      if (action === 'delete') setSelectedServerIds([]);
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
+  const handleBatchPing = async () => {
+    if (selectedVisibleServers.length === 0) return;
+    setBatchBusy(true);
+    try {
+      for (const id of selectedVisibleServers) {
+        const srv = state.servers.find((s) => s.id === id);
+        if (srv && srv.enabled) {
+          await onPingServer(srv.id, srv.name);
+        }
+      }
+    } finally {
+      setBatchBusy(false);
+    }
+  };
 
   const openAddDialog = () => {
     setFormErr('');
@@ -260,6 +487,9 @@ export function GatewayView({
     setSrvAllowPrivate(false);
     setSrvTrustedCommand(false);
     setSrvAllowCustomCommand(false);
+    setSrvSourceType('manual');
+    setSrvSourceLabel('');
+    setSrvSourceGroup('');
     setAddOpen(true);
   };
 
@@ -275,6 +505,9 @@ export function GatewayView({
     setSrvAllowPrivate(s.allowPrivateNetwork === true);
     setSrvTrustedCommand(s.trustedCommand === true);
     setSrvAllowCustomCommand(s.customCommandApproved === true);
+    setSrvSourceType(s.sourceType || (s.origin === 'demo' || s.origin === 'fixture' ? 'builtin' : 'manual'));
+    setSrvSourceLabel(s.sourceLabel || '');
+    setSrvSourceGroup(s.sourceGroup || '');
   };
 
   const handleAddSubmit = async () => {
@@ -315,6 +548,9 @@ export function GatewayView({
           allowPrivateNetwork: srvProto !== 'stdio' ? srvAllowPrivate : undefined,
           trustedCommand: srvProto === 'stdio' ? srvTrustedCommand : undefined,
           allowCustomCommand: srvProto === 'stdio' ? srvAllowCustomCommand : undefined,
+          sourceType: srvSourceType,
+          sourceLabel: srvSourceLabel.trim() || undefined,
+          sourceGroup: srvSourceGroup.trim() || undefined,
         });
         setExpanded((prev) => ({ ...prev, [srvName.trim().toLowerCase()]: true }));
         setAddOpen(false);
@@ -349,6 +585,9 @@ export function GatewayView({
         allowPrivateNetwork: srvProto !== 'stdio' ? srvAllowPrivate : undefined,
         trustedCommand: srvProto === 'stdio' ? srvTrustedCommand : undefined,
         allowCustomCommand: srvProto === 'stdio' ? srvAllowCustomCommand : undefined,
+        sourceType: srvSourceType,
+        sourceLabel: srvSourceLabel.trim(),
+        sourceGroup: srvSourceGroup.trim(),
       });
       setEditTarget(null);
     } catch (err) {
@@ -529,42 +768,159 @@ export function GatewayView({
           </span>
         </div>
 
-        <div className="box-b">
+        <div className="box-b od-stack" style={{ '--od-gap': '10px' } as CSSProperties}>
           <div
             className="od-row"
-            style={{ '--od-gap': '12px', flexWrap: 'wrap' } as CSSProperties}
+            style={{ '--od-gap': '12px', flexWrap: 'wrap', justifyContent: 'space-between' } as CSSProperties}
           >
-            <ProtoSeg
-              label="筛选服务"
-              items={
-                [
-                  ['all', `全部 ${counts.all}`],
-                  ['ok', `正常 ${counts.ok}`],
-                  ['quarantined', `已隔离 ${counts.quarantined}`],
-                ] as const
-              }
-              value={filter}
-              onChange={setFilter}
-            />
-            <label className="sr-only" htmlFor="svcQ">
-              搜索服务、工具、资源或模板
-            </label>
-            <input
-              className="input"
-              id="svcQ"
-              placeholder="搜索服务、工具、资源 URI 或 Prompt…"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              style={{ maxWidth: 320 }}
-            />
+            <div className="od-row" style={{ '--od-gap': '10px', flexWrap: 'wrap' } as CSSProperties}>
+              <ProtoSeg
+                label="筛选服务"
+                items={
+                  [
+                    ['all', `全部 ${counts.all}`],
+                    ['ok', `正常 ${counts.ok}`],
+                    ['quarantined', `已隔离 ${counts.quarantined}`],
+                  ] as const
+                }
+                value={filter}
+                onChange={setFilter}
+              />
+              <ProtoSeg
+                label="来源分类"
+                items={
+                  [
+                    ['all', '全部分类'],
+                    ['git-repo', `仓库 ${sourceCounts['git-repo']}`],
+                    ['agent-host', `Agent ${sourceCounts['agent-host']}`],
+                    ['registry', `目录 ${sourceCounts.registry}`],
+                    ['manual', `手动 ${sourceCounts.manual}`],
+                    ['builtin', `内置 ${sourceCounts.builtin}`],
+                  ] as const
+                }
+                value={sourceFilter}
+                onChange={setSourceFilter}
+              />
+            </div>
+            <div className="od-row" style={{ '--od-gap': '8px', flexWrap: 'wrap' } as CSSProperties}>
+              <label className="sr-only" htmlFor="svcQ">
+                搜索服务、工具、资源或模板
+              </label>
+              <input
+                className="input"
+                id="svcQ"
+                placeholder="搜索服务、来源、工具、URI…"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                style={{ width: 240 }}
+              />
+              <button
+                type="button"
+                className={`btn sm${groupBySource ? ' pri' : ''}`}
+                onClick={() => setGroupBySource((prev) => !prev)}
+              >
+                <span>{groupBySource ? '逻辑树分组：开' : '逻辑树分组：关'}</span>
+              </button>
+            </div>
           </div>
+
+          {selectedVisibleServers.length > 0 && (
+            <div className="batch-bar">
+              <span className="small" style={{ fontWeight: 600 }}>
+                已选中 {selectedVisibleServers.length} 个服务
+              </span>
+              <div className="od-row" style={{ '--od-gap': '6px', flexWrap: 'wrap' } as CSSProperties}>
+                <button
+                  type="button"
+                  className="btn sm"
+                  disabled={batchBusy}
+                  onClick={() => toggleSelectGroup(visibleServerIds)}
+                >
+                  <span>{selectedVisibleServers.length === visibleServerIds.length ? '取消全选' : '全选当前'}</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn sm"
+                  disabled={batchBusy}
+                  onClick={() => void runBatchServerAction('enable')}
+                >
+                  <span>批量启用</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn sm"
+                  disabled={batchBusy}
+                  onClick={() => void runBatchServerAction('disable')}
+                >
+                  <span>批量停用</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn sm"
+                  disabled={batchBusy}
+                  onClick={() => void runBatchServerAction('set-tools-mode', 'lazy')}
+                >
+                  <span>工具全 Lazy</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn sm"
+                  disabled={batchBusy}
+                  onClick={() => void runBatchServerAction('set-tools-mode', 'pinned')}
+                >
+                  <span>工具全 Pinned</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn sm"
+                  disabled={batchBusy}
+                  onClick={() => void handleBatchPing()}
+                >
+                  <span>{batchBusy ? '处理中…' : '批量 Ping'}</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn sm pri"
+                  disabled={batchBusy}
+                  onClick={() => {
+                    const first = state.servers.find((s) => s.id === selectedVisibleServers[0]);
+                    setBatchSourceType(first?.sourceType || 'manual');
+                    setBatchSourceLabel(first?.sourceLabel || '');
+                    setBatchSourceGroup(first?.sourceGroup || '');
+                    setBatchEditOpen(true);
+                  }}
+                >
+                  <span>批量编辑分类</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn sm danger"
+                  disabled={batchBusy}
+                  onClick={() => setBatchDeleteOpen(true)}
+                >
+                  <span>批量移除</span>
+                </button>
+              </div>
+            </div>
+          )}
         </div>
 
         <div className="tbl-wrap">
           <table className="tbl">
             <thead>
               <tr>
-                <th>名称与配置</th>
+                <th style={{ width: 34 }}>
+                  <input
+                    type="checkbox"
+                    aria-label="全选当前筛选的服务"
+                    checked={
+                      visibleServerIds.length > 0 &&
+                      selectedVisibleServers.length === visibleServerIds.length
+                    }
+                    onChange={() => toggleSelectGroup(visibleServerIds)}
+                  />
+                </th>
+                <th>名称与逻辑归属</th>
                 <th>状态</th>
                 <th className="num">延迟 / 占用</th>
                 <th>
@@ -589,7 +945,7 @@ export function GatewayView({
             <tbody>
               {filteredServers.length === 0 ? (
                 <tr>
-                  <td colSpan={6}>
+                  <td colSpan={7}>
                     <div className="empty">
                       <ProtoIcon name="search" />
                       <b>没有找到匹配的服务</b>
@@ -599,6 +955,7 @@ export function GatewayView({
                         className="btn sm"
                         onClick={() => {
                           setFilter('all');
+                          setSourceFilter('all');
                           setQuery('');
                         }}
                       >
@@ -607,8 +964,8 @@ export function GatewayView({
                     </div>
                   </td>
                 </tr>
-              ) : (
-                filteredServers.map((s) => {
+              ) : (() => {
+                const renderServerBlock = (s: McpServer, inGroup: boolean, isLastInGroup: boolean) => {
                   const isBad = s.state === 'quarantined';
                   const isOffline = s.enabled && !isBad && s.state === 'offline';
                   const isDegraded = s.enabled && !isBad && s.state === 'degraded';
@@ -630,12 +987,37 @@ export function GatewayView({
                     s.protocol === 'stdio' && s.args?.length
                       ? `${s.commandOrUrl} ${s.args.join(' ')}`
                       : s.commandOrUrl;
+                  const srvSelected = selectedServerIds.includes(s.id);
+                  const serverSelectedTools = visibleTools
+                    .map((t) => t.name)
+                    .filter((name) => selectedToolNames.includes(name));
+                  const cat = getServerCategory(s);
 
                   return (
                     <Fragment key={s.id}>
-                      <tr className={`svc${isBad ? ' bad-row' : ''}`}>
+                      <tr className={`svc${isBad ? ' bad-row' : ''}${srvSelected ? ' selected-row' : ''}`}>
                         <td>
-                          <div className="od-row" style={{ '--od-gap': '6px', flexWrap: 'wrap' } as CSSProperties}>
+                          <input
+                            type="checkbox"
+                            aria-label={`选择服务 ${s.name}`}
+                            checked={srvSelected}
+                            onChange={() => toggleSelectServer(s.id)}
+                          />
+                        </td>
+                        <td>
+                          <div
+                            className="od-row"
+                            style={{
+                              '--od-gap': '6px',
+                              flexWrap: 'wrap',
+                              paddingLeft: inGroup ? '14px' : undefined,
+                            } as CSSProperties}
+                          >
+                            {inGroup && (
+                              <span className="tree-branch mono" aria-hidden="true">
+                                {isLastInGroup ? '└─' : '├─'}
+                              </span>
+                            )}
                             <button
                               type="button"
                               className="btn link"
@@ -648,12 +1030,14 @@ export function GatewayView({
                               {s.name}
                             </button>
                             <DataOriginTag origin={s.origin} />
+                            <span className="tag">{SERVER_CATEGORY_META[cat].short}</span>
+                            {s.sourceLabel && <span className="tag info mono">{s.sourceLabel}</span>}
                             <span className="tag mono">{s.protocol}</span>
                             {s.secretRef && <span className="tag info mono">{s.secretRef}</span>}
                           </div>
                           <div
                             className="small muted mono od-truncate"
-                            style={{ maxWidth: 360, paddingLeft: 24, fontWeight: 400 }}
+                            style={{ maxWidth: 360, paddingLeft: inGroup ? 42 : 24, fontWeight: 400 }}
                             title={cmdLine}
                           >
                             {cmdLine}
@@ -663,7 +1047,7 @@ export function GatewayView({
                               className="small od-truncate"
                               style={{
                                 maxWidth: 420,
-                                paddingLeft: 24,
+                                paddingLeft: inGroup ? 42 : 24,
                                 fontWeight: 400,
                                 color: isOffline ? 'var(--bad)' : 'var(--warn)',
                               }}
@@ -735,10 +1119,10 @@ export function GatewayView({
                         </td>
                       </tr>
 
-                      {/* Server expanded sub-toolbar: 3 MCP Primitives + Batch Pinned/Lazy */}
+                      {/* Server expanded sub-toolbar: 3 MCP Primitives + Batch Tools */}
                       {isOpen && (
                         <tr>
-                          <td colSpan={6} style={{ padding: 0 }}>
+                          <td colSpan={7} style={{ padding: 0 }}>
                             <div className="srv-subbar">
                               <ProtoSeg
                                 label={`${s.name} MCP 原语`}
@@ -754,11 +1138,46 @@ export function GatewayView({
                                   setServerSubTab((prev) => ({ ...prev, [s.id]: val }))
                                 }
                               />
-                              <div className="od-row" style={{ '--od-gap': '8px' } as CSSProperties}>
+                              <div className="od-row" style={{ '--od-gap': '8px', flexWrap: 'wrap' } as CSSProperties}>
                                 {s.env && Object.keys(s.env).length > 0 && (
                                   <span className="small muted mono">
                                     env: {Object.keys(s.env).join(', ')}
                                   </span>
+                                )}
+                                {activeSub === 'tools' && serverSelectedTools.length > 0 && (
+                                  <>
+                                    <span className="small" style={{ fontWeight: 600 }}>
+                                      已选 {serverSelectedTools.length} 工具:
+                                    </span>
+                                    <button
+                                      type="button"
+                                      className="btn sm"
+                                      onClick={() => void onBatchTools({ toolNames: serverSelectedTools, mode: 'lazy' })}
+                                    >
+                                      <span>批量 Lazy</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="btn sm"
+                                      onClick={() => void onBatchTools({ toolNames: serverSelectedTools, mode: 'pinned' })}
+                                    >
+                                      <span>批量 Pinned</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="btn sm"
+                                      onClick={() => void onBatchTools({ toolNames: serverSelectedTools, hitl: true })}
+                                    >
+                                      <span>开 HITL</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="btn sm"
+                                      onClick={() => void onBatchTools({ toolNames: serverSelectedTools, hitl: false })}
+                                    >
+                                      <span>关 HITL</span>
+                                    </button>
+                                  </>
                                 )}
                                 {activeSub === 'tools' && s.tools.length > 1 && (
                                   <>
@@ -789,7 +1208,7 @@ export function GatewayView({
                         const missingKey = extractMissingKeyForServer(s);
                         return (
                           <tr>
-                            <td colSpan={6} style={{ padding: '10px 14px' }}>
+                            <td colSpan={7} style={{ padding: '10px 14px' }}>
                               <div className={`flash ${isOffline ? 'bad' : 'warn'}`} style={{ margin: 0 }}>
                                 <ProtoIcon name="alert" />
                                 <div className="t">
@@ -856,8 +1275,17 @@ export function GatewayView({
                         visibleTools.map((t) => {
                           const isDestructive = Boolean(t.annotations?.destructiveHint);
                           const isReadOnly = t.annotations?.readOnlyHint ?? t.readOnly;
+                          const toolChecked = selectedToolNames.includes(t.name);
                           return (
                             <tr key={t.name} className="child">
+                              <td>
+                                <input
+                                  type="checkbox"
+                                  aria-label={`选择工具 ${t.name}`}
+                                  checked={toolChecked}
+                                  onChange={() => toggleSelectTool(t.name)}
+                                />
+                              </td>
                               <td>
                                 <div className="od-row" style={{ '--od-gap': '6px', flexWrap: 'wrap' } as CSSProperties}>
                                   <span className="mono small" style={{ fontWeight: 600 }}>
@@ -928,13 +1356,14 @@ export function GatewayView({
                       {isOpen && activeSub === 'resources' && (
                         s.resources.length === 0 ? (
                           <tr className="child">
-                            <td colSpan={6} className="muted small">
+                            <td colSpan={7} className="muted small">
                               该服务暂未声明 MCP Resources 资源端点。
                             </td>
                           </tr>
                         ) : (
                           s.resources.map((r) => (
                             <tr key={r.uri} className="child">
+                              <td />
                               <td colSpan={3}>
                                 <div className="mono small" style={{ fontWeight: 600 }}>
                                   {r.uri}
@@ -956,13 +1385,14 @@ export function GatewayView({
                       {isOpen && activeSub === 'prompts' && (
                         s.prompts.length === 0 ? (
                           <tr className="child">
-                            <td colSpan={6} className="muted small">
+                            <td colSpan={7} className="muted small">
                               该服务暂未声明 MCP Prompts 模板。
                             </td>
                           </tr>
                         ) : (
                           s.prompts.map((p) => (
                             <tr key={p.name} className="child">
+                              <td />
                               <td colSpan={3}>
                                 <div className="mono small" style={{ fontWeight: 600 }}>
                                   {p.name}
@@ -992,8 +1422,172 @@ export function GatewayView({
                       )}
                     </Fragment>
                   );
-                })
-              )}
+                };
+
+                if (!groupBySource) {
+                  return filteredServers.map((s, idx) =>
+                    renderServerBlock(s, false, idx === filteredServers.length - 1)
+                  );
+                }
+
+                return groupedServerTree.map((catNode) => {
+                  const catIds = catNode.allServers.map((srv) => srv.id);
+                  const allCatChecked =
+                    catIds.length > 0 && catIds.every((id) => selectedServerIds.includes(id));
+                  const catCollapsed = Boolean(collapsedGroups[catNode.key]);
+                  const totalCatTools = catNode.allServers.reduce((acc, srv) => acc + srv.tools.length, 0);
+                  const useTwoLevel =
+                    catNode.category === 'git-repo' ||
+                    catNode.category === 'agent-host' ||
+                    catNode.category === 'registry' ||
+                    catNode.subGroups.length > 1;
+
+                  return (
+                    <Fragment key={catNode.key}>
+                      <tr className="group-row">
+                        <td>
+                          <input
+                            type="checkbox"
+                            aria-label={`全选分类 ${catNode.categoryLabel}`}
+                            checked={allCatChecked}
+                            onChange={() => toggleSelectGroup(catIds)}
+                          />
+                        </td>
+                        <td colSpan={6}>
+                          <div className="od-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
+                            <div className="od-row" style={{ '--od-gap': '8px', flexWrap: 'wrap' } as CSSProperties}>
+                              <button
+                                type="button"
+                                className="btn link sm"
+                                aria-expanded={!catCollapsed}
+                                onClick={() =>
+                                  setCollapsedGroups((prev) => ({
+                                    ...prev,
+                                    [catNode.key]: !prev[catNode.key],
+                                  }))
+                                }
+                              >
+                                <ProtoIcon
+                                  name="chev"
+                                  className={`tree-chev${!catCollapsed ? ' open' : ''}`}
+                                />
+                                <ProtoIcon
+                                  name={!catCollapsed ? 'folderOpen' : 'folder'}
+                                  className="tree-folder-ic"
+                                />
+                                <span style={{ fontWeight: 700 }}>{catNode.categoryLabel}</span>
+                              </button>
+                              <span className="small muted">
+                                {catNode.allServers.length} 服务 · {totalCatTools} 工具
+                              </span>
+                            </div>
+                            {!useTwoLevel && catNode.allLinkedSkills.length > 0 && (
+                              <div className="od-row" style={{ '--od-gap': '6px', flexWrap: 'wrap' } as CSSProperties}>
+                                <span className="small muted">关联 Skill：</span>
+                                {catNode.allLinkedSkills.map((skId) => (
+                                  <span key={skId} className="tag ok mono">
+                                    ↗ {skId}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+
+                      {!catCollapsed &&
+                        (!useTwoLevel
+                          ? catNode.allServers.map((s, idx) =>
+                              renderServerBlock(s, true, idx === catNode.allServers.length - 1)
+                            )
+                          : catNode.subGroups.map((subGrp, subIdx) => {
+                              const subIds = subGrp.servers.map((srv) => srv.id);
+                              const allSubChecked =
+                                subIds.length > 0 &&
+                                subIds.every((id) => selectedServerIds.includes(id));
+                              const subCollapsed = Boolean(collapsedGroups[subGrp.key]);
+                              const subTotalTools = subGrp.servers.reduce(
+                                (acc, srv) => acc + srv.tools.length,
+                                0
+                              );
+                              const isLastSub = subIdx === catNode.subGroups.length - 1;
+
+                              return (
+                                <Fragment key={subGrp.key}>
+                                  <tr className="subgroup-row">
+                                    <td>
+                                      <input
+                                        type="checkbox"
+                                        aria-label={`全选来源 ${subGrp.subLabel}`}
+                                        checked={allSubChecked}
+                                        onChange={() => toggleSelectGroup(subIds)}
+                                      />
+                                    </td>
+                                    <td colSpan={6}>
+                                      <div
+                                        className="od-row"
+                                        style={{
+                                          justifyContent: 'space-between',
+                                          flexWrap: 'wrap',
+                                          gap: '8px',
+                                          paddingLeft: '10px',
+                                        }}
+                                      >
+                                        <div
+                                          className="od-row"
+                                          style={{ '--od-gap': '6px', flexWrap: 'wrap' } as CSSProperties}
+                                        >
+                                          <span className="tree-branch mono" aria-hidden="true">
+                                            {isLastSub ? '└─' : '├─'}
+                                          </span>
+                                          <button
+                                            type="button"
+                                            className="btn link sm"
+                                            aria-expanded={!subCollapsed}
+                                            onClick={() =>
+                                              setCollapsedGroups((prev) => ({
+                                                ...prev,
+                                                [subGrp.key]: !prev[subGrp.key],
+                                              }))
+                                            }
+                                          >
+                                            <ProtoIcon
+                                              name="chev"
+                                              className={`tree-chev${!subCollapsed ? ' open' : ''}`}
+                                            />
+                                            <span className="tag info mono">{subGrp.subLabel}</span>
+                                          </button>
+                                          <span className="small muted">
+                                            {subGrp.servers.length} 服务 · {subTotalTools} 工具
+                                          </span>
+                                        </div>
+                                        {subGrp.linkedSkillIds.length > 0 && (
+                                          <div
+                                            className="od-row"
+                                            style={{ '--od-gap': '6px', flexWrap: 'wrap' } as CSSProperties}
+                                          >
+                                            <span className="small muted">关联 Skill：</span>
+                                            {subGrp.linkedSkillIds.map((skId) => (
+                                              <span key={skId} className="tag ok mono">
+                                                ↗ {skId}
+                                              </span>
+                                            ))}
+                                          </div>
+                                        )}
+                                      </div>
+                                    </td>
+                                  </tr>
+                                  {!subCollapsed &&
+                                    subGrp.servers.map((s, idx) =>
+                                      renderServerBlock(s, true, idx === subGrp.servers.length - 1)
+                                    )}
+                                </Fragment>
+                              );
+                            }))}
+                    </Fragment>
+                  );
+                });
+              })()}
             </tbody>
           </table>
         </div>
@@ -1518,7 +2112,131 @@ export function GatewayView({
               </label>
             </div>
         )}
+        <div className="grid-3" style={{ gap: '12px' }}>
+          <div className="field">
+            <label htmlFor="editSrcType">来源分类</label>
+            <select
+              id="editSrcType"
+              className="input"
+              value={srvSourceType}
+              onChange={(e) => setSrvSourceType(e.target.value as McpServerSourceType)}
+            >
+              <option value="git-repo">GitHub / 仓库</option>
+              <option value="agent-host">Agent 宿主</option>
+              <option value="registry">官方 Registry</option>
+              <option value="mcpb">MCPB 包</option>
+              <option value="json-import">mcp.json 导入</option>
+              <option value="manual">手动配置</option>
+              <option value="builtin">内置演示</option>
+            </select>
+          </div>
+          <div className="field">
+            <label htmlFor="editSrcLabel">来源标识（仓库/Agent名）</label>
+            <input
+              id="editSrcLabel"
+              className="input mono"
+              value={srvSourceLabel}
+              onChange={(e) => setSrvSourceLabel(e.target.value)}
+              placeholder="如 upstash/context7 或 Codex CLI"
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="editSrcGroup">逻辑分组（可选）</label>
+            <input
+              id="editSrcGroup"
+              className="input"
+              value={srvSourceGroup}
+              onChange={(e) => setSrvSourceGroup(e.target.value)}
+              placeholder="自定义组名"
+            />
+          </div>
+        </div>
         {formErr && <span className="err">{formErr}</span>}
+      </ModalDialog>
+
+      {/* Batch Edit Server Classification Modal */}
+      <ModalDialog
+        open={batchEditOpen}
+        title={`批量编辑 ${selectedVisibleServers.length} 个 MCP 服务的分类归属`}
+        confirmLabel="应用批量修改"
+        busy={batchBusy}
+        onClose={() => setBatchEditOpen(false)}
+        onConfirm={async () => {
+          setBatchBusy(true);
+          try {
+            await onBatchServers({
+              serverIds: selectedVisibleServers,
+              action: 'update-meta',
+              sourceType: batchSourceType,
+              sourceLabel: batchSourceLabel,
+              sourceGroup: batchSourceGroup,
+            });
+            setBatchEditOpen(false);
+          } finally {
+            setBatchBusy(false);
+          }
+        }}
+      >
+        <div className="od-stack" style={{ '--od-gap': '12px' } as CSSProperties}>
+          <p className="small muted">
+            将所选 <b>{selectedVisibleServers.length}</b> 个服务统一归类到指定来源或自定义逻辑分组下，方便按仓库、Agent 或团队模块组织。
+          </p>
+          <div className="field">
+            <label htmlFor="batchSrcType">来源分类</label>
+            <select
+              id="batchSrcType"
+              className="input"
+              value={batchSourceType}
+              onChange={(e) => setBatchSourceType(e.target.value as McpServerSourceType)}
+            >
+              <option value="git-repo">GitHub / 仓库</option>
+              <option value="agent-host">Agent 宿主</option>
+              <option value="registry">官方 Registry</option>
+              <option value="mcpb">MCPB 包</option>
+              <option value="json-import">mcp.json 导入</option>
+              <option value="manual">手动配置</option>
+              <option value="builtin">内置演示</option>
+            </select>
+          </div>
+          <div className="field">
+            <label htmlFor="batchSrcLabel">来源标识（如 owner/repo 或 Codex CLI）</label>
+            <input
+              id="batchSrcLabel"
+              className="input mono"
+              value={batchSourceLabel}
+              onChange={(e) => setBatchSourceLabel(e.target.value)}
+              placeholder="留空可清除或保持分组标题"
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="batchSrcGroup">逻辑分组名（优先作为树形父节点显示）</label>
+            <input
+              id="batchSrcGroup"
+              className="input"
+              value={batchSourceGroup}
+              onChange={(e) => setBatchSourceGroup(e.target.value)}
+              placeholder="例如：代码审查链、研发基础设施"
+            />
+          </div>
+        </div>
+      </ModalDialog>
+
+      {/* Batch Delete Confirm */}
+      <ModalDialog
+        open={batchDeleteOpen}
+        title={`批量移除 ${selectedVisibleServers.length} 个 MCP Server？`}
+        confirmLabel="确认批量移除"
+        danger
+        busy={batchBusy}
+        onClose={() => setBatchDeleteOpen(false)}
+        onConfirm={async () => {
+          await runBatchServerAction('delete');
+          setBatchDeleteOpen(false);
+        }}
+      >
+        <p>
+          将移除选中的 <b>{selectedVisibleServers.length}</b> 个服务及其挂载的全部下游工具。此操作不可恢复。
+        </p>
       </ModalDialog>
 
       <VaultKeyModal

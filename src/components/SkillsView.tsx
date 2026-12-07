@@ -1,8 +1,12 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type CSSProperties } from 'react';
 import type {
+  DualLayerSkill,
   GatewayStateSnapshot,
+  McpServer,
+  RemoteSkillScanResult,
   SkillFileCategory,
   SkillFileEntry,
+  SkillHostOrigin,
   SkillSourceType,
   WorkspaceSkillCandidate,
 } from '../types/toolbox';
@@ -25,15 +29,85 @@ interface SkillsViewProps {
     files?: Array<{ path: string; content: string }>;
     sourceType?: SkillSourceType;
     sourcePath?: string;
+    overwrite?: boolean;
   }) => Promise<string>;
-  onImportWorkspaceSkill: (payload: {
+  onImportWorkspaceSkill?: (payload: {
     relativeDir: string;
     id?: string;
     version?: string;
     summary?: string;
   }) => Promise<string>;
+  onImportLocalSkills: (payload: {
+    items: Array<{ origin: SkillHostOrigin; relativeDir: string; id?: string; overwrite?: boolean }>;
+    overwrite?: boolean;
+  }) => Promise<string[]>;
+  onImportRemoteSkills: (payload: {
+    repoUrl: string;
+    ref?: string;
+    subdirs: string[];
+    allowPrivateNetwork?: boolean;
+    overwrite?: boolean;
+  }) => Promise<string[]>;
+  onSyncSkill: (skillId: string) => Promise<void>;
+  onBatchSkills: (payload: {
+    skillIds: string[];
+    action: 'mount' | 'unmount' | 'update-meta' | 'delete' | 'sync';
+    host?: string;
+    patch?: {
+      sourceType?: SkillSourceType;
+      sourcePath?: string;
+      version?: string;
+      summary?: string;
+    };
+  }) => Promise<void>;
   onSaveSkillFile: (skillId: string, filePath: string, content: string) => Promise<void>;
   onDeleteSkillFile: (skillId: string, filePath: string) => Promise<void>;
+}
+
+type SkillCategoryKey = 'git-repo' | 'agent' | 'manual' | 'builtin';
+
+const SKILL_CATEGORY_META: Record<SkillCategoryKey, { label: string; short: string; order: number }> = {
+  'git-repo': { label: 'GitHub 仓库', short: '仓库', order: 1 },
+  agent: { label: 'Agent / 宿主目录', short: 'Agent', order: 2 },
+  manual: { label: '手动 / 本地上传', short: '手动', order: 3 },
+  builtin: { label: '内置演示', short: '内置', order: 4 },
+};
+
+function getSkillCategory(s: DualLayerSkill): SkillCategoryKey {
+  if (s.sourceType === 'git-repo' || s.sourceType === 'package' || s.remoteSource) return 'git-repo';
+  if (s.sourceType === 'host-local' || s.sourceType === 'workspace' || s.hostSource) return 'agent';
+  if (s.sourceType === 'builtin' || s.origin === 'demo') return 'builtin';
+  return 'manual';
+}
+
+function getSkillSubLabel(s: DualLayerSkill): string {
+  const cat = getSkillCategory(s);
+  if (cat === 'git-repo') return s.remoteSource?.repo || s.sourcePath || '远程仓库';
+  if (cat === 'agent') return s.hostSource?.originLabel || (s.sourceType === 'workspace' ? '工作区 skills/' : '宿主目录');
+  if (cat === 'builtin') return '内置示例技能';
+  return s.sourceType === 'folder-upload' ? '本地目录上传' : '手动新建';
+}
+
+function findRelatedServersForSkill(s: DualLayerSkill, servers: McpServer[]): McpServer[] {
+  return servers.filter((srv) => {
+    if (s.remoteSource?.repo && srv.sourceLabel && srv.sourceLabel.includes(s.remoteSource.repo)) {
+      return true;
+    }
+    if (
+      s.hostSource?.origin.includes('codex') &&
+      srv.sourceType === 'agent-host' &&
+      (srv.sourceLabel || '').toLowerCase().includes('codex')
+    ) {
+      return true;
+    }
+    if (s.mounted && s.mountedBy && srv.sourceLabel && srv.sourceLabel === s.mountedBy) {
+      return true;
+    }
+    if (s.id.includes(srv.id) || (srv.id.length >= 3 && s.skillMarkdown.toLowerCase().includes(srv.id))) {
+      return true;
+    }
+    return false;
+  });
 }
 
 const CATEGORY_LABEL: Record<SkillFileCategory, string> = {
@@ -236,16 +310,32 @@ export function SkillsView({
   onUnmountSkill,
   onSaveMarkdown,
   onCreateSkill,
-  onImportWorkspaceSkill,
+  onImportLocalSkills,
+  onImportRemoteSkills,
+  onSyncSkill,
+  onBatchSkills,
   onSaveSkillFile,
   onDeleteSkillFile,
 }: SkillsViewProps) {
   const [filter, setFilter] = useState<'all' | 'on' | 'off'>('all');
+  const [sourceFilter, setSourceFilter] = useState<'all' | SkillCategoryKey>('all');
+  const [skillQuery, setSkillQuery] = useState('');
+  const [groupBySource, setGroupBySource] = useState(true);
+  const [collapsedSkillGroups, setCollapsedSkillGroups] = useState<Record<string, boolean>>({});
+  const [selectedSkillIds, setSelectedSkillIds] = useState<string[]>([]);
+  const [batchSkillBusy, setBatchSkillBusy] = useState(false);
+  const [batchSkillEditOpen, setBatchSkillEditOpen] = useState(false);
+  const [batchSkillDeleteOpen, setBatchSkillDeleteOpen] = useState(false);
+  const [batchSkSourceType, setBatchSkSourceType] = useState<SkillSourceType | ''>('');
+  const [batchSkSourcePath, setBatchSkSourcePath] = useState('');
+  const [batchSkVersion, setBatchSkVersion] = useState('');
+  const [batchSkSummary, setBatchSkSummary] = useState('');
   const [selectedId, setSelectedId] = useState<string>(state.skills[0]?.id || '');
   const [layer, setLayer] = useState<'md' | 'tools' | 'files'>('md');
   const [editing, setEditing] = useState(false);
   const [draftMd, setDraftMd] = useState('');
   const [saving, setSaving] = useState(false);
+  const [syncingSkill, setSyncingSkill] = useState(false);
   const [infoTip, setInfoTip] = useState<{ title: string; body: string } | null>(null);
 
   // Directory explorer state (inside "目录文件" tab)
@@ -260,21 +350,34 @@ export function SkillsView({
 
   // Import Skill Bundle dialog state
   const [importOpen, setImportOpen] = useState(false);
-  const [importMode, setImportMode] = useState<'folder' | 'workspace' | 'manual'>('folder');
+  const [importMode, setImportMode] = useState<'remote' | 'local' | 'folder' | 'manual'>('remote');
   const [importErr, setImportErr] = useState('');
 
-  // Mode 1: Local folder upload
+  // Mode: Remote GitHub repo scan & import
+  const [remoteRepoUrl, setRemoteRepoUrl] = useState('');
+  const [remoteAllowPrivate, setRemoteAllowPrivate] = useState(false);
+  const [scanningRemote, setScanningRemote] = useState(false);
+  const [remoteScan, setRemoteScan] = useState<RemoteSkillScanResult | null>(null);
+  const [pickedRemoteSubdirs, setPickedRemoteSubdirs] = useState<string[]>([]);
+  const [previewRemoteSubdir, setPreviewRemoteSubdir] = useState<string | null>(null);
+  const [remoteOverwrite, setRemoteOverwrite] = useState(false);
+
+  // Mode: Local workspace + CC/Codex host directory scan
+  const [localCandidates, setLocalCandidates] = useState<WorkspaceSkillCandidate[]>([]);
+  const [loadingCandidates, setLoadingCandidates] = useState(false);
+  const [localOriginFilter, setLocalOriginFilter] = useState<'all' | 'claude' | 'codex' | 'workspace' | 'agents'>('all');
+  const [pickedLocalKeys, setPickedLocalKeys] = useState<string[]>([]);
+  const [previewLocalKey, setPreviewLocalKey] = useState<string | null>(null);
+  const [localOverwrite, setLocalOverwrite] = useState(false);
+
+  // Mode: Local folder upload
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const [uploadedFolderName, setUploadedFolderName] = useState('');
   const [uploadedFiles, setUploadedFiles] = useState<Array<{ path: string; content: string; sizeBytes: number }>>([]);
   const [folderSkillId, setFolderSkillId] = useState('');
   const [folderVersion, setFolderVersion] = useState('1.0.0');
   const [folderSummary, setFolderSummary] = useState('');
-
-  // Mode 2: Workspace candidates
-  const [workspaceCandidates, setWorkspaceCandidates] = useState<WorkspaceSkillCandidate[]>([]);
-  const [loadingCandidates, setLoadingCandidates] = useState(false);
-  const [pickedWorkspaceDir, setPickedWorkspaceDir] = useState('');
+  const [folderOverwrite, setFolderOverwrite] = useState(false);
 
   // Mode 3: Manual bundle creation
   const [newId, setNewId] = useState('');
@@ -290,11 +393,125 @@ export function SkillsView({
   const [includeReadme, setIncludeReadme] = useState(true);
 
   const mountedCount = state.skills.filter((s) => s.mounted).length;
-  const list = state.skills.filter((s) =>
-    filter === 'all' ? true : filter === 'on' ? s.mounted : !s.mounted
+  const skillCategoryCounts = useMemo(() => {
+    const counts: Record<SkillCategoryKey, number> = {
+      'git-repo': 0,
+      agent: 0,
+      manual: 0,
+      builtin: 0,
+    };
+    for (const s of state.skills) counts[getSkillCategory(s)] += 1;
+    return counts;
+  }, [state.skills]);
+
+  const list = useMemo(() => {
+    const q = skillQuery.trim().toLowerCase();
+    return state.skills.filter((s) => {
+      if (filter === 'on' && !s.mounted) return false;
+      if (filter === 'off' && s.mounted) return false;
+      if (sourceFilter !== 'all' && getSkillCategory(s) !== sourceFilter) return false;
+      if (!q) return true;
+      return (
+        s.id.toLowerCase().includes(q) ||
+        s.summary.toLowerCase().includes(q) ||
+        (s.sourcePath || '').toLowerCase().includes(q) ||
+        (s.remoteSource?.repo || '').toLowerCase().includes(q) ||
+        (s.hostSource?.originLabel || '').toLowerCase().includes(q)
+      );
+    });
+  }, [state.skills, filter, sourceFilter, skillQuery]);
+
+  const groupedSkillTree = useMemo(() => {
+    const catMap = new Map<
+      SkillCategoryKey,
+      {
+        category: SkillCategoryKey;
+        categoryLabel: string;
+        order: number;
+        subMap: Map<string, { key: string; subLabel: string; skills: DualLayerSkill[] }>;
+      }
+    >();
+
+    for (const s of list) {
+      const cat = getSkillCategory(s);
+      const subLabel = getSkillSubLabel(s);
+      const subKey = `${cat}::${subLabel}`;
+      let catNode = catMap.get(cat);
+      if (!catNode) {
+        catNode = {
+          category: cat,
+          categoryLabel: SKILL_CATEGORY_META[cat].label,
+          order: SKILL_CATEGORY_META[cat].order,
+          subMap: new Map(),
+        };
+        catMap.set(cat, catNode);
+      }
+      let subNode = catNode.subMap.get(subKey);
+      if (!subNode) {
+        subNode = { key: subKey, subLabel, skills: [] };
+        catNode.subMap.set(subKey, subNode);
+      }
+      subNode.skills.push(s);
+    }
+
+    return Array.from(catMap.values())
+      .sort((a, b) => a.order - b.order)
+      .map((catNode) => {
+        const subGroups = Array.from(catNode.subMap.values()).sort((a, b) =>
+          a.subLabel.localeCompare(b.subLabel)
+        );
+        const allSkills = subGroups.flatMap((sg) => sg.skills);
+        return {
+          category: catNode.category,
+          key: `cat:${catNode.category}`,
+          categoryLabel: catNode.categoryLabel,
+          subGroups,
+          allSkills,
+        };
+      });
+  }, [list]);
+
+  const visibleSkillIds = useMemo(() => list.map((s) => s.id), [list]);
+  const selectedVisibleSkills = useMemo(
+    () => selectedSkillIds.filter((id) => visibleSkillIds.includes(id)),
+    [selectedSkillIds, visibleSkillIds]
   );
 
+  const toggleSelectSkill = (id: string) => {
+    setSelectedSkillIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+    );
+  };
+
+  const toggleSelectSkillGroup = (ids: string[]) => {
+    const allSelected = ids.length > 0 && ids.every((id) => selectedSkillIds.includes(id));
+    setSelectedSkillIds((prev) =>
+      allSelected ? prev.filter((id) => !ids.includes(id)) : Array.from(new Set([...prev, ...ids]))
+    );
+  };
+
+  const runBatchSkillAction = async (
+    action: 'mount' | 'unmount' | 'delete' | 'sync'
+  ) => {
+    if (selectedVisibleSkills.length === 0) return;
+    setBatchSkillBusy(true);
+    try {
+      await onBatchSkills({
+        skillIds: selectedVisibleSkills,
+        action,
+        host: action === 'mount' ? 'Claude Code' : undefined,
+      });
+      if (action === 'delete') setSelectedSkillIds([]);
+    } finally {
+      setBatchSkillBusy(false);
+    }
+  };
+
   const selectedSkill = state.skills.find((s) => s.id === selectedId) || state.skills[0];
+  const selectedRelatedServers = useMemo(
+    () => (selectedSkill ? findRelatedServersForSkill(selectedSkill, state.servers) : []),
+    [selectedSkill, state.servers]
+  );
   const activeFile =
     selectedSkill?.files.find((f) => f.path === selectedFilePath) || selectedSkill?.files[0];
 
@@ -420,24 +637,69 @@ export function SkillsView({
     }
   }, [activeFile?.path, activeFile?.sha256]);
 
-  const loadWorkspaceCandidates = async () => {
+  const localKey = (c: WorkspaceSkillCandidate) => `${c.origin || 'workspace-skills'}:${c.relativeDir}`;
+
+  const loadLocalCandidates = async () => {
     setLoadingCandidates(true);
     try {
-      const cands = await api.getWorkspaceSkillCandidates();
-      setWorkspaceCandidates(cands);
-      const firstAvailable = cands.find((c) => !c.alreadyImported) || cands[0];
-      setPickedWorkspaceDir(firstAvailable?.relativeDir || '');
+      const cands = await api.getLocalSkillCandidates();
+      setLocalCandidates(cands);
+      const firstAvailable = cands.find((c) => !c.alreadyImported);
+      setPickedLocalKeys(firstAvailable ? [localKey(firstAvailable)] : []);
+      setPreviewLocalKey(firstAvailable ? localKey(firstAvailable) : cands[0] ? localKey(cands[0]) : null);
     } catch (err) {
-      setImportErr(err instanceof Error ? err.message : '扫描工作区 skills/ 目录失败');
+      setImportErr(err instanceof Error ? err.message : '扫描本机及工作区 Skill 目录失败');
     } finally {
       setLoadingCandidates(false);
+    }
+  };
+
+  const handleScanRemoteRepo = async () => {
+    if (!remoteRepoUrl.trim()) {
+      setImportErr('请输入 GitHub 仓库或目录 URL。');
+      return;
+    }
+    setImportErr('');
+    setScanningRemote(true);
+    setRemoteScan(null);
+    setPickedRemoteSubdirs([]);
+    setPreviewRemoteSubdir(null);
+    setRemoteOverwrite(false);
+    try {
+      const result = await api.scanRemoteSkills({
+        repoUrl: remoteRepoUrl.trim(),
+        allowPrivateNetwork: remoteAllowPrivate,
+      });
+      setRemoteScan(result);
+      const defaultSelected = result.candidates.filter((c) => !c.alreadyImported).map((c) => c.subdir);
+      setPickedRemoteSubdirs(defaultSelected.length > 0 ? defaultSelected : result.candidates[0] ? [result.candidates[0].subdir] : []);
+      setPreviewRemoteSubdir(result.candidates[0]?.subdir ?? null);
+    } catch (err) {
+      setImportErr(err instanceof Error ? err.message : '扫描 GitHub 仓库失败');
+    } finally {
+      setScanningRemote(false);
     }
   };
 
   const openImportDialog = () => {
     setImportErr('');
     setImportOpen(true);
-    loadWorkspaceCandidates();
+    void loadLocalCandidates();
+  };
+
+  const handleSyncSelectedSkill = async () => {
+    if (!selectedSkill) return;
+    setSyncingSkill(true);
+    try {
+      await onSyncSkill(selectedSkill.id);
+    } catch (err) {
+      setInfoTip({
+        title: '同步更新失败',
+        body: err instanceof Error ? err.message : '无法从上游仓库或本机目录拉取更新',
+      });
+    } finally {
+      setSyncingSkill(false);
+    }
   };
 
   const handleFolderPicked = async (e: ChangeEvent<HTMLInputElement>) => {
@@ -559,11 +821,76 @@ export function SkillsView({
     }
   };
 
+  const filteredLocalCandidates = useMemo(() => {
+    if (localOriginFilter === 'all') return localCandidates;
+    if (localOriginFilter === 'claude') {
+      return localCandidates.filter((c) => c.origin === 'user-claude' || c.origin === 'workspace-claude');
+    }
+    if (localOriginFilter === 'codex') {
+      return localCandidates.filter((c) => c.origin === 'user-codex');
+    }
+    if (localOriginFilter === 'agents') {
+      return localCandidates.filter((c) => c.origin === 'user-agents' || c.origin === 'workspace-agents');
+    }
+    return localCandidates.filter((c) => c.origin === 'workspace-skills' || c.origin === 'workspace-claude' || c.origin === 'workspace-agents');
+  }, [localCandidates, localOriginFilter]);
+
   const handleConfirmImport = async () => {
     setImportErr('');
     setSaving(true);
     try {
-      if (importMode === 'folder') {
+      if (importMode === 'remote') {
+        if (!remoteScan) {
+          setImportErr('请先输入 GitHub 仓库链接并点击「扫描仓库」。');
+          return;
+        }
+        if (pickedRemoteSubdirs.length === 0) {
+          setImportErr('请至少勾选一个要导入的 Skill。');
+          return;
+        }
+        const selectedCands = remoteScan.candidates.filter((c) => pickedRemoteSubdirs.includes(c.subdir));
+        const hasConflict = selectedCands.some((c) => c.alreadyImported);
+        if (hasConflict && !remoteOverwrite) {
+          setImportErr('所选 Skill 中包含已存在的条目，请取消勾选冲突项或勾选下方「覆盖同名 Skill」。');
+          return;
+        }
+        const importedIds = await onImportRemoteSkills({
+          repoUrl: remoteRepoUrl.trim(),
+          ref: remoteScan.ref,
+          subdirs: pickedRemoteSubdirs,
+          allowPrivateNetwork: remoteAllowPrivate,
+          overwrite: remoteOverwrite,
+        });
+        if (importedIds[0]) {
+          setSelectedId(importedIds[0]);
+          setLayer('files');
+        }
+        setImportOpen(false);
+      } else if (importMode === 'local') {
+        if (pickedLocalKeys.length === 0) {
+          setImportErr('请至少勾选一个本机或工作区 Skill 目录。');
+          return;
+        }
+        const selectedCands = localCandidates.filter((c) => pickedLocalKeys.includes(localKey(c)));
+        const hasConflict = selectedCands.some((c) => c.alreadyImported);
+        if (hasConflict && !localOverwrite) {
+          setImportErr('所选 Skill 中包含已存在的条目，请取消勾选冲突项或勾选下方「覆盖同名 Skill」。');
+          return;
+        }
+        const importedIds = await onImportLocalSkills({
+          items: selectedCands.map((c) => ({
+            origin: c.origin || 'workspace-skills',
+            relativeDir: c.relativeDir,
+            overwrite: localOverwrite,
+          })),
+          overwrite: localOverwrite,
+        });
+        if (importedIds[0]) {
+          setSelectedId(importedIds[0]);
+          setLayer('files');
+        }
+        setImportOpen(false);
+      } else if (importMode === 'folder') {
         if (uploadedFiles.length === 0) {
           setImportErr('请先选择一个包含 SKILL.md 的本地 Skill 目录。');
           return;
@@ -579,28 +906,14 @@ export function SkillsView({
           files: uploadedFiles.map((f) => ({ path: f.path, content: f.content })),
           sourceType: 'folder-upload',
           sourcePath: uploadedFolderName ? `${uploadedFolderName}/` : undefined,
+          overwrite: folderOverwrite,
         });
         setSelectedId(createdId);
         setLayer('files');
         setImportOpen(false);
         setUploadedFiles([]);
         setUploadedFolderName('');
-      } else if (importMode === 'workspace') {
-        if (!pickedWorkspaceDir) {
-          setImportErr('请选择一个工作区 Skill 目录。');
-          return;
-        }
-        const cand = workspaceCandidates.find((c) => c.relativeDir === pickedWorkspaceDir);
-        if (cand?.alreadyImported) {
-          setImportErr(`Skill「${cand.id}」已在列表中，无需重复导入。`);
-          return;
-        }
-        const createdId = await onImportWorkspaceSkill({
-          relativeDir: pickedWorkspaceDir,
-        });
-        setSelectedId(createdId);
-        setLayer('files');
-        setImportOpen(false);
+        setFolderOverwrite(false);
       } else {
         if (!newId.trim() || !newSummary.trim() || !newMd.trim()) {
           setImportErr('请完整填写 Skill 名称、用途简介与 SKILL.md 内容。');
@@ -681,56 +994,312 @@ export function SkillsView({
         <section className="box" id="s-list">
           <div className="box-h">
             <h2>已安装的 Skill</h2>
-            <span className="hint">共 {state.skills.length} 个</span>
+            <div className="od-row" style={{ '--od-gap': '8px' } as CSSProperties}>
+              <span className="hint">共 {state.skills.length} 个</span>
+              <button
+                type="button"
+                className={`btn sm${groupBySource ? ' pri' : ''}`}
+                onClick={() => setGroupBySource((prev) => !prev)}
+              >
+                <span>{groupBySource ? '分组树：开' : '分组树：关'}</span>
+              </button>
+            </div>
           </div>
-          <div className="filter">
-            <ProtoSeg
-              label="筛选 Skill"
-              items={
+          <div className="filter od-stack" style={{ '--od-gap': '8px' } as CSSProperties}>
+            <div className="od-row" style={{ '--od-gap': '8px', flexWrap: 'wrap' } as CSSProperties}>
+              <ProtoSeg
+                label="筛选 Skill"
+                items={
+                  [
+                    ['all', '全部'],
+                    ['on', `使用中 ${mountedCount}`],
+                    ['off', `待命 ${state.skills.length - mountedCount}`],
+                  ] as const
+                }
+                value={filter}
+                onChange={setFilter}
+              />
+            </div>
+            <div className="od-cluster" role="group" aria-label="来源分类" style={{ '--od-gap': '6px' } as CSSProperties}>
+              {(
                 [
-                  ['all', '全部'],
-                  ['on', `使用中 ${mountedCount}`],
-                  ['off', `待命 ${state.skills.length - mountedCount}`],
+                  ['all', '全部分类'],
+                  ['git-repo', `仓库 ${skillCategoryCounts['git-repo']}`],
+                  ['agent', `Agent ${skillCategoryCounts.agent}`],
+                  ['manual', `手动 ${skillCategoryCounts.manual}`],
+                  ['builtin', `内置 ${skillCategoryCounts.builtin}`],
                 ] as const
-              }
-              value={filter}
-              onChange={setFilter}
+              ).map(([val, text]) => (
+                <button
+                  key={val}
+                  type="button"
+                  className="chip-btn"
+                  aria-pressed={sourceFilter === val ? 'true' : 'false'}
+                  onClick={() => setSourceFilter(val)}
+                >
+                  {text}
+                </button>
+              ))}
+            </div>
+            <input
+              className="input"
+              placeholder="搜索 Skill 名称、来源仓库或宿主…"
+              value={skillQuery}
+              onChange={(e) => setSkillQuery(e.target.value)}
             />
           </div>
+
+          {selectedVisibleSkills.length > 0 && (
+            <div className="batch-bar" style={{ margin: '0 12px 10px' }}>
+              <div className="od-row" style={{ justifyContent: 'space-between', width: '100%', flexWrap: 'wrap', gap: '6px' }}>
+                <span className="small" style={{ fontWeight: 600 }}>
+                  已选 {selectedVisibleSkills.length} 个
+                </span>
+                <div className="od-row" style={{ '--od-gap': '6px', flexWrap: 'wrap' } as CSSProperties}>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    disabled={batchSkillBusy}
+                    onClick={() => toggleSelectSkillGroup(visibleSkillIds)}
+                  >
+                    <span>{selectedVisibleSkills.length === visibleSkillIds.length ? '取消' : '全选'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    disabled={batchSkillBusy}
+                    onClick={() => void runBatchSkillAction('mount')}
+                  >
+                    <span>挂载</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    disabled={batchSkillBusy}
+                    onClick={() => void runBatchSkillAction('unmount')}
+                  >
+                    <span>卸载</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    disabled={batchSkillBusy}
+                    onClick={() => void runBatchSkillAction('sync')}
+                  >
+                    <span>同步</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn sm pri"
+                    disabled={batchSkillBusy}
+                    onClick={() => {
+                      const first = state.skills.find((s) => s.id === selectedVisibleSkills[0]);
+                      setBatchSkSourceType(first?.sourceType || '');
+                      setBatchSkSourcePath(first?.sourcePath || '');
+                      setBatchSkVersion('');
+                      setBatchSkSummary('');
+                      setBatchSkillEditOpen(true);
+                    }}
+                  >
+                    <span>编辑</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn sm danger"
+                    disabled={batchSkillBusy}
+                    onClick={() => setBatchSkillDeleteOpen(true)}
+                  >
+                    <span>移除</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
           {list.length === 0 ? (
             <div className="empty">
               <ProtoIcon name="inbox" />
               <b>这个分类下没有 Skill</b>
-              <span>切换到「全部」查看所有 Skill。</span>
+              <span>切换到「全部分类」或清空搜索查看所有 Skill。</span>
             </div>
-          ) : (
-            list.map((s) => (
-              <button
-                key={s.id}
-                type="button"
-                className="skill-item"
-                aria-current={selectedSkill?.id === s.id ? 'true' : undefined}
-                onClick={() => {
-                  setSelectedId(s.id);
-                  setLayer('md');
-                }}
-              >
-                <div className="od-row" style={{ justifyContent: 'space-between' }}>
-                  <span className="od-row"><span className="nm">{s.id}</span><DataOriginTag origin={s.origin} /></span>
-                  <span className="small muted mono">{s.files.length} 文件</span>
+          ) : (() => {
+            const renderSkillRow = (s: DualLayerSkill, inGroup: boolean, isLastInGroup: boolean) => {
+              const checked = selectedSkillIds.includes(s.id);
+              const active = selectedSkill?.id === s.id;
+              const relatedSrvs = findRelatedServersForSkill(s, state.servers);
+              const cat = getSkillCategory(s);
+
+              return (
+                <div
+                  key={s.id}
+                  className={`skill-item${checked ? ' checked' : ''}`}
+                  aria-current={active ? 'true' : undefined}
+                >
+                  <div className="od-row" style={{ alignItems: 'flex-start', '--od-gap': '8px' } as CSSProperties}>
+                    <input
+                      type="checkbox"
+                      aria-label={`选择 Skill ${s.id}`}
+                      checked={checked}
+                      onChange={() => toggleSelectSkill(s.id)}
+                      style={{ marginTop: '3px' }}
+                    />
+                    {inGroup && (
+                      <span className="tree-branch mono" aria-hidden="true" style={{ marginTop: '1px' }}>
+                        {isLastInGroup ? '└─' : '├─'}
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      className="skill-item-main"
+                      onClick={() => {
+                        setSelectedId(s.id);
+                        setLayer('md');
+                      }}
+                    >
+                      <div className="od-row" style={{ justifyContent: 'space-between', gap: '6px' }}>
+                        <span className="od-row" style={{ '--od-gap': '6px', flexWrap: 'wrap' } as CSSProperties}>
+                          <span className="nm">{s.id}</span>
+                          <DataOriginTag origin={s.origin} />
+                          <span className="tag">{SKILL_CATEGORY_META[cat].short}</span>
+                        </span>
+                        <span className="small muted mono">{s.files.length} 文件</span>
+                      </div>
+                      <span className="ds">{s.summary}</span>
+                      <div className="od-row" style={{ '--od-gap': '6px', flexWrap: 'wrap' } as CSSProperties}>
+                        {s.mounted ? (
+                          <ProtoStatus
+                            kind="ok"
+                            text={`使用中 · ${s.estimatedTokens.toLocaleString('en-US')} tok`}
+                          />
+                        ) : (
+                          <ProtoStatus kind="off" text="待命" />
+                        )}
+                        {relatedSrvs.length > 0 && (
+                          <span className="tag info mono">
+                            ↗ MCP: {relatedSrvs.map((srv) => srv.id).slice(0, 2).join(', ')}
+                          </span>
+                        )}
+                      </div>
+                    </button>
+                  </div>
                 </div>
-                <span className="ds">{s.summary}</span>
-                {s.mounted ? (
-                  <ProtoStatus
-                    kind="ok"
-                    text={`使用中 · 占 ${s.estimatedTokens.toLocaleString('en-US')} Token`}
-                  />
-                ) : (
-                  <ProtoStatus kind="off" text="待命 · 不占 Token" />
-                )}
-              </button>
-            ))
-          )}
+              );
+            };
+
+            if (!groupBySource) {
+              return list.map((s, idx) => renderSkillRow(s, false, idx === list.length - 1));
+            }
+
+            return groupedSkillTree.map((catNode) => {
+              const catIds = catNode.allSkills.map((s) => s.id);
+              const allCatChecked =
+                catIds.length > 0 && catIds.every((id) => selectedSkillIds.includes(id));
+              const catCollapsed = Boolean(collapsedSkillGroups[catNode.key]);
+              const mountedInCat = catNode.allSkills.filter((s) => s.mounted).length;
+              const useTwoLevel =
+                catNode.category === 'git-repo' ||
+                catNode.category === 'agent' ||
+                catNode.subGroups.length > 1;
+
+              return (
+                <div key={catNode.key} className="tree-cat-node">
+                  <div className="tree-cat-h">
+                    <input
+                      type="checkbox"
+                      aria-label={`全选分类 ${catNode.categoryLabel}`}
+                      checked={allCatChecked}
+                      onChange={() => toggleSelectSkillGroup(catIds)}
+                    />
+                    <button
+                      type="button"
+                      className="btn link sm od-fill"
+                      aria-expanded={!catCollapsed}
+                      style={{ justifyContent: 'flex-start', gap: '5px' }}
+                      onClick={() =>
+                        setCollapsedSkillGroups((prev) => ({
+                          ...prev,
+                          [catNode.key]: !prev[catNode.key],
+                        }))
+                      }
+                    >
+                      <ProtoIcon name="chev" className={`tree-chev${!catCollapsed ? ' open' : ''}`} />
+                      <ProtoIcon
+                        name={!catCollapsed ? 'folderOpen' : 'folder'}
+                        className="tree-folder-ic"
+                      />
+                      <span style={{ fontWeight: 700 }}>{catNode.categoryLabel}</span>
+                    </button>
+                    <span className="small muted mono">
+                      {mountedInCat}/{catNode.allSkills.length}
+                    </span>
+                  </div>
+
+                  {!catCollapsed && (
+                    <div className="tree-children" style={{ '--tree-depth': 1 } as CSSProperties}>
+                      {!useTwoLevel
+                        ? catNode.allSkills.map((s, idx) =>
+                            renderSkillRow(s, true, idx === catNode.allSkills.length - 1)
+                          )
+                        : catNode.subGroups.map((subGrp) => {
+                            const subIds = subGrp.skills.map((s) => s.id);
+                            const allSubChecked =
+                              subIds.length > 0 &&
+                              subIds.every((id) => selectedSkillIds.includes(id));
+                            const subCollapsed = Boolean(collapsedSkillGroups[subGrp.key]);
+                            const mountedInSub = subGrp.skills.filter((s) => s.mounted).length;
+
+                            return (
+                              <div key={subGrp.key} className="skill-group">
+                                <div className="tree-sub-h">
+                                  <input
+                                    type="checkbox"
+                                    aria-label={`全选来源 ${subGrp.subLabel}`}
+                                    checked={allSubChecked}
+                                    onChange={() => toggleSelectSkillGroup(subIds)}
+                                  />
+                                  <button
+                                    type="button"
+                                    className="btn link sm od-fill"
+                                    aria-expanded={!subCollapsed}
+                                    style={{ justifyContent: 'flex-start', gap: '5px' }}
+                                    onClick={() =>
+                                      setCollapsedSkillGroups((prev) => ({
+                                        ...prev,
+                                        [subGrp.key]: !prev[subGrp.key],
+                                      }))
+                                    }
+                                  >
+                                    <ProtoIcon
+                                      name="chev"
+                                      className={`tree-chev${!subCollapsed ? ' open' : ''}`}
+                                    />
+                                    <span className="tag info mono">{subGrp.subLabel}</span>
+                                  </button>
+                                  <span className="small muted mono">
+                                    {mountedInSub}/{subGrp.skills.length}
+                                  </span>
+                                </div>
+                                {!subCollapsed && (
+                                  <div
+                                    className="tree-children"
+                                    style={{ '--tree-depth': 2 } as CSSProperties}
+                                  >
+                                    {subGrp.skills.map((s, idx) => (
+                                      <div key={s.id} style={{ paddingLeft: '14px' }}>
+                                        {renderSkillRow(s, true, idx === subGrp.skills.length - 1)}
+                                      </div>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                    </div>
+                  )}
+                </div>
+              );
+            });
+          })()}
         </section>
 
         {/* Right Skill Detail */}
@@ -739,14 +1308,43 @@ export function SkillsView({
             <div className="box-h">
               <h2 className="mono">{selectedSkill.id}</h2>
               <span className="hint">v{selectedSkill.version}</span>
-              {selectedSkill.sourcePath && (
+              {(selectedSkill.remoteSource || selectedSkill.hostSource || selectedSkill.sourcePath) && (
                 <span className="hint mono" style={{ marginLeft: 'auto' }}>
-                  {selectedSkill.sourcePath}
+                  {selectedSkill.remoteSource
+                    ? `GitHub: ${selectedSkill.remoteSource.repo}@${selectedSkill.remoteSource.ref}${selectedSkill.remoteSource.subdir ? `/${selectedSkill.remoteSource.subdir}` : ''}`
+                    : selectedSkill.hostSource
+                      ? `${selectedSkill.hostSource.originLabel}${selectedSkill.hostSource.relativeDir}`
+                      : selectedSkill.sourcePath}
                 </span>
               )}
             </div>
 
             <div className="box-b od-stack" style={{ '--od-gap': '16px' } as CSSProperties}>
+              <div className="logic-chain">
+                <span className="tag">{SKILL_CATEGORY_META[getSkillCategory(selectedSkill)].label}</span>
+                <span className="muted">→</span>
+                <span className="tag info mono">{getSkillSubLabel(selectedSkill)}</span>
+                <span className="muted">→</span>
+                <span className="tag mono">{selectedSkill.id}</span>
+                <span className="muted">→</span>
+                <span className="tag mono">
+                  {selectedSkill.attachedTools.map((t) => t.name).slice(0, 2).join(', ') || 'SOP 指令'}
+                </span>
+                {selectedSkill.mounted && (
+                  <>
+                    <span className="muted">→</span>
+                    <span className="tag ok">宿主：{selectedSkill.mountedBy || 'Claude Code'}</span>
+                  </>
+                )}
+                {selectedRelatedServers.length > 0 && (
+                  <>
+                    <span className="muted">·</span>
+                    <span className="tag info mono">
+                      关联 MCP：{selectedRelatedServers.map((srv) => srv.name).join(', ')}
+                    </span>
+                  </>
+                )}
+              </div>
               <div
                 className="od-row"
                 style={{ '--od-gap': '16px', flexWrap: 'wrap' } as CSSProperties}
@@ -1044,7 +1642,24 @@ export function SkillsView({
               </div>
             </div>
 
-            <div className="box-f">
+            <div className="box-f" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
+              <div className="od-row" style={{ '--od-gap': '8px' } as CSSProperties}>
+                {(selectedSkill.remoteSource || selectedSkill.hostSource) && (
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={syncingSkill}
+                    onClick={handleSyncSelectedSkill}
+                  >
+                    <span>{syncingSkill ? '同步中…' : '同步最新'}</span>
+                  </button>
+                )}
+                {selectedSkill.lastSyncedAt && (
+                  <span className="small muted">
+                    最近同步：{new Date(selectedSkill.lastSyncedAt).toLocaleString()}
+                  </span>
+                )}
+              </div>
               {selectedSkill.mounted ? (
                 <button
                   type="button"
@@ -1075,19 +1690,24 @@ export function SkillsView({
         wide
         title="导入 Skill 目录包"
         confirmLabel={
-          importMode === 'workspace' ? '导入所选工作区目录' : '导入并计算整包指纹'
+          importMode === 'remote'
+            ? `导入所选远端 Skill (${pickedRemoteSubdirs.length})`
+            : importMode === 'local'
+              ? `导入所选目录 (${pickedLocalKeys.length})`
+              : '导入并计算整包指纹'
         }
         busy={saving}
         onClose={() => setImportOpen(false)}
         onConfirm={handleConfirmImport}
       >
-        <div className="od-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap' }}>
+        <div className="od-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
           <ProtoSeg
             label="导入方式"
             items={
               [
+                ['remote', 'GitHub 仓库'],
+                ['local', '本机 CC / Codex'],
                 ['folder', '上传本地目录'],
-                ['workspace', '工作区目录'],
                 ['manual', '手动新建'],
               ] as const
             }
@@ -1095,12 +1715,293 @@ export function SkillsView({
             onChange={(m) => {
               setImportMode(m);
               setImportErr('');
+              if (m === 'local' && localCandidates.length === 0) {
+                void loadLocalCandidates();
+              }
             }}
           />
           <span className="small muted">支持 SKILL.md + scripts / references / templates / README</span>
         </div>
 
-        {importMode === 'folder' ? (
+        {importMode === 'remote' ? (
+          <div className="od-stack" style={{ '--od-gap': '12px' } as CSSProperties}>
+            <div className="field">
+              <label htmlFor="remoteRepoUrlInput">GitHub 仓库或 Skill 目录 URL</label>
+              <div className="od-row" style={{ '--od-gap': '8px' } as CSSProperties}>
+                <input
+                  id="remoteRepoUrlInput"
+                  className="input mono od-fill"
+                  value={remoteRepoUrl}
+                  onChange={(e) => setRemoteRepoUrl(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !scanningRemote) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      void handleScanRemoteRepo();
+                    }
+                  }}
+                  placeholder="https://github.com/owner/repo 或 .../tree/main/.claude/skills/my-skill"
+                />
+                <button
+                  type="button"
+                  className="btn pri"
+                  disabled={scanningRemote || !remoteRepoUrl.trim()}
+                  onClick={handleScanRemoteRepo}
+                >
+                  <span>{scanningRemote ? '扫描中…' : '扫描仓库'}</span>
+                </button>
+              </div>
+              <span className="help">
+                公开 GitHub 仓库免密钥直接拉取归档扫描，无需配置 Token（自动识别 .claude/skills/*、.agents/skills/*、skills/* 等）；仅私有仓库需在 Vault 中配置 GITHUB_PERSONAL_TOKEN。
+              </span>
+            </div>
+
+            <label className="od-row small muted" style={{ '--od-gap': '8px', cursor: 'pointer' } as CSSProperties}>
+              <input
+                type="checkbox"
+                checked={remoteAllowPrivate}
+                onChange={(e) => setRemoteAllowPrivate(e.target.checked)}
+              />
+              <span>允许访问本机或内网 GitHub API 代理（默认关闭以防内网探测）</span>
+            </label>
+
+            {remoteScan && (
+              <div className="od-stack" style={{ '--od-gap': '10px' } as CSSProperties}>
+                <div className="od-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
+                  <span className="small">
+                    <b>{remoteScan.repo}</b>
+                    <span className="muted mono"> @{remoteScan.ref}</span> · 发现 {remoteScan.candidates.length} 个 Skill
+                  </span>
+                  <div className="od-row" style={{ '--od-gap': '6px' } as CSSProperties}>
+                    <button
+                      type="button"
+                      className="chip-btn"
+                      onClick={() => setPickedRemoteSubdirs(remoteScan.candidates.map((c) => c.subdir))}
+                    >
+                      全选
+                    </button>
+                    <button
+                      type="button"
+                      className="chip-btn"
+                      onClick={() => setPickedRemoteSubdirs([])}
+                    >
+                      清空
+                    </button>
+                  </div>
+                </div>
+
+                <div className="od-stack" style={{ '--od-gap': '8px', maxHeight: '240px', overflowY: 'auto' } as CSSProperties}>
+                  {remoteScan.candidates.map((cand) => {
+                    const checked = pickedRemoteSubdirs.includes(cand.subdir);
+                    const previewOpen = previewRemoteSubdir === cand.subdir;
+                    return (
+                      <div
+                        key={cand.subdir || '__root__'}
+                        className="cand-item"
+                        aria-current={checked ? 'true' : undefined}
+                        style={{ textAlign: 'left' }}
+                      >
+                        <div className="od-row" style={{ justifyContent: 'space-between', gap: '8px' }}>
+                          <label className="od-row od-fill" style={{ '--od-gap': '8px', cursor: 'pointer' } as CSSProperties}>
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={(e) => {
+                                setPickedRemoteSubdirs((prev) =>
+                                  e.target.checked
+                                    ? [...prev, cand.subdir]
+                                    : prev.filter((item) => item !== cand.subdir)
+                                );
+                              }}
+                            />
+                            <span className="mono" style={{ fontWeight: 600 }}>{cand.id}</span>
+                            <span className="tag mono">v{cand.version}</span>
+                            {cand.subdir && <span className="small muted mono">{cand.subdir}</span>}
+                          </label>
+                          <div className="od-row" style={{ '--od-gap': '6px' } as CSSProperties}>
+                            {cand.hasScripts && <span className="tag">含脚本 ({cand.scriptPaths.length})</span>}
+                            {cand.alreadyImported && (
+                              <span className="tag">已存在 v{cand.existingVersion || '?'}</span>
+                            )}
+                            <button
+                              type="button"
+                              className="chip-btn"
+                              onClick={() => setPreviewRemoteSubdir(previewOpen ? null : cand.subdir)}
+                            >
+                              {previewOpen ? '收起目录树' : `预览 (${cand.fileCount})`}
+                            </button>
+                          </div>
+                        </div>
+                        <span className="small muted">{cand.summary}</span>
+                        {previewOpen && (
+                          <pre className="code" style={{ maxHeight: '140px', overflow: 'auto', marginTop: '6px' }}>
+                            {formatAsciiTree(cand.files, cand.id)}
+                          </pre>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {remoteScan.candidates.some((c) => pickedRemoteSubdirs.includes(c.subdir) && c.hasScripts) && (
+                  <div className="flash warn">
+                    <ProtoIcon name="alert" />
+                    <div className="t">
+                      <b>包含可执行脚本</b>
+                      <span>
+                        所选 Skill 目录中含有 scripts/* 文件，导入后受整包 SHA-256 指纹锁保护；请确认仓库来源可信后再导入。
+                      </span>
+                    </div>
+                  </div>
+                )}
+
+                {remoteScan.candidates.some((c) => pickedRemoteSubdirs.includes(c.subdir) && c.alreadyImported) && (
+                  <label className="od-row small" style={{ '--od-gap': '8px', cursor: 'pointer' } as CSSProperties}>
+                    <input
+                      type="checkbox"
+                      checked={remoteOverwrite}
+                      onChange={(e) => setRemoteOverwrite(e.target.checked)}
+                    />
+                    <span>覆盖已存在的同名 Skill（保留历史调用统计并重算整包指纹）</span>
+                  </label>
+                )}
+              </div>
+            )}
+          </div>
+        ) : importMode === 'local' ? (
+          <div className="od-stack" style={{ '--od-gap': '10px' } as CSSProperties}>
+            <div className="od-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
+              <span className="small muted">
+                自动扫描工作区（skills/、.claude/skills/、.agents/skills/）与本机（~/.claude/skills、~/.codex/skills、~/.agents/skills）。
+              </span>
+              <button
+                type="button"
+                className="btn sm"
+                disabled={loadingCandidates}
+                onClick={loadLocalCandidates}
+              >
+                <span>{loadingCandidates ? '扫描中…' : '重新扫描'}</span>
+              </button>
+            </div>
+
+            <div className="od-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
+              <ProtoSeg
+                label="来源筛选"
+                items={
+                  [
+                    ['all', `全部 ${localCandidates.length}`],
+                    ['claude', 'Claude'],
+                    ['codex', 'Codex'],
+                    ['agents', '.agents'],
+                    ['workspace', '工作区'],
+                  ] as const
+                }
+                value={localOriginFilter}
+                onChange={setLocalOriginFilter}
+              />
+              {filteredLocalCandidates.length > 0 && (
+                <div className="od-row" style={{ '--od-gap': '6px' } as CSSProperties}>
+                  <button
+                    type="button"
+                    className="chip-btn"
+                    onClick={() => setPickedLocalKeys(filteredLocalCandidates.map(localKey))}
+                  >
+                    全选当前
+                  </button>
+                  <button
+                    type="button"
+                    className="chip-btn"
+                    onClick={() => setPickedLocalKeys([])}
+                  >
+                    清空
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {loadingCandidates ? (
+              <div className="small muted">正在扫描本机与工作区 Skill 目录…</div>
+            ) : filteredLocalCandidates.length === 0 ? (
+              <div className="empty" style={{ padding: '20px' }}>
+                <b>未发现匹配的本地 Skill 目录</b>
+                <span>请确认工作区或 ~/.claude/skills、~/.codex/skills、~/.agents/skills 下存在包含 SKILL.md 的目录。</span>
+              </div>
+            ) : (
+              <div className="od-stack" style={{ '--od-gap': '8px', maxHeight: '240px', overflowY: 'auto' } as CSSProperties}>
+                {filteredLocalCandidates.map((cand) => {
+                  const key = localKey(cand);
+                  const checked = pickedLocalKeys.includes(key);
+                  const previewOpen = previewLocalKey === key;
+                  return (
+                    <div
+                      key={key}
+                      className="cand-item"
+                      aria-current={checked ? 'true' : undefined}
+                      style={{ textAlign: 'left' }}
+                    >
+                      <div className="od-row" style={{ justifyContent: 'space-between', gap: '8px' }}>
+                        <label className="od-row od-fill" style={{ '--od-gap': '8px', cursor: 'pointer' } as CSSProperties}>
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) => {
+                              setPickedLocalKeys((prev) =>
+                                e.target.checked ? [...prev, key] : prev.filter((item) => item !== key)
+                              );
+                            }}
+                          />
+                          <span className="mono" style={{ fontWeight: 600 }}>{cand.id}</span>
+                          <span className="tag">{cand.originLabel || '工作区'}</span>
+                          <span className="small muted mono">{cand.displayPath || `skills/${cand.relativeDir}`}</span>
+                        </label>
+                        <div className="od-row" style={{ '--od-gap': '6px' } as CSSProperties}>
+                          {cand.hasScripts && <span className="tag">含脚本 ({cand.scriptPaths?.length || 0})</span>}
+                          {cand.alreadyImported && (
+                            <span className="tag">已存在 v{cand.existingVersion || cand.version}</span>
+                          )}
+                          <button
+                            type="button"
+                            className="chip-btn"
+                            onClick={() => setPreviewLocalKey(previewOpen ? null : key)}
+                          >
+                            {previewOpen ? '收起目录树' : `预览 (${cand.fileCount})`}
+                          </button>
+                        </div>
+                      </div>
+                      <span className="small muted">{cand.summary}</span>
+                      {previewOpen && (
+                        <pre className="code" style={{ maxHeight: '140px', overflow: 'auto', marginTop: '6px' }}>
+                          {formatAsciiTree(cand.files, cand.id)}
+                        </pre>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {localCandidates.some((c) => pickedLocalKeys.includes(localKey(c)) && c.hasScripts) && (
+              <div className="flash warn">
+                <ProtoIcon name="alert" />
+                <div className="t">
+                  <b>包含可执行脚本</b>
+                  <span>所选本地 Skill 中包含 scripts/* 脚本文件，导入后将纳入整包 SHA-256 指纹锁。</span>
+                </div>
+              </div>
+            )}
+
+            {localCandidates.some((c) => pickedLocalKeys.includes(localKey(c)) && c.alreadyImported) && (
+              <label className="od-row small" style={{ '--od-gap': '8px', cursor: 'pointer' } as CSSProperties}>
+                <input
+                  type="checkbox"
+                  checked={localOverwrite}
+                  onChange={(e) => setLocalOverwrite(e.target.checked)}
+                />
+                <span>覆盖已存在的同名 Skill（保留历史调用统计并重算整包指纹）</span>
+              </label>
+            )}
+          </div>
+        ) : importMode === 'folder' ? (
           <div className="od-stack" style={{ '--od-gap': '12px' } as CSSProperties}>
             <div className="drop-zone">
               <div className="od-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap' }}>
@@ -1165,51 +2066,17 @@ export function SkillsView({
                     {formatAsciiTree(uploadedFiles, uploadedFolderName || folderSkillId)}
                   </pre>
                 </div>
+                {state.skills.some((s) => s.id === folderSkillId.trim().toLowerCase()) && (
+                  <label className="od-row small" style={{ '--od-gap': '8px', cursor: 'pointer' } as CSSProperties}>
+                    <input
+                      type="checkbox"
+                      checked={folderOverwrite}
+                      onChange={(e) => setFolderOverwrite(e.target.checked)}
+                    />
+                    <span>覆盖已存在的同名 Skill</span>
+                  </label>
+                )}
               </>
-            )}
-          </div>
-        ) : importMode === 'workspace' ? (
-          <div className="od-stack" style={{ '--od-gap': '10px' } as CSSProperties}>
-            <p className="small muted">
-              扫描当前工作区 <span className="mono">skills/</span> 目录下包含{' '}
-              <span className="mono">SKILL.md</span> 的标准 Skill 包，一键导入整套目录文件。
-            </p>
-            {loadingCandidates ? (
-              <div className="small muted">正在扫描工作区目录…</div>
-            ) : workspaceCandidates.length === 0 ? (
-              <div className="empty" style={{ padding: '20px' }}>
-                <b>工作区 skills/ 下暂无可导入目录</b>
-                <span>请将包含 SKILL.md 的目录放入项目根目录的 skills/ 文件夹。</span>
-              </div>
-            ) : (
-              <div className="od-stack" style={{ '--od-gap': '8px' } as CSSProperties}>
-                {workspaceCandidates.map((cand) => (
-                  <button
-                    key={cand.relativeDir}
-                    type="button"
-                    className="cand-item"
-                    aria-current={pickedWorkspaceDir === cand.relativeDir ? 'true' : undefined}
-                    onClick={() => setPickedWorkspaceDir(cand.relativeDir)}
-                  >
-                    <div className="od-row" style={{ justifyContent: 'space-between' }}>
-                      <span className="mono" style={{ fontWeight: 600 }}>
-                        skills/{cand.relativeDir}
-                      </span>
-                      <span className="small muted">
-                        {cand.alreadyImported ? '已导入' : `${cand.fileCount} 个文件 · v${cand.version}`}
-                      </span>
-                    </div>
-                    <span className="small muted">{cand.summary}</span>
-                    <div className="od-cluster" style={{ '--od-gap': '6px' } as CSSProperties}>
-                      {cand.files.map((f) => (
-                        <span key={f.path} className="tag mono">
-                          {f.path}
-                        </span>
-                      ))}
-                    </div>
-                  </button>
-                ))}
-              </div>
             )}
           </div>
         ) : (
@@ -1313,6 +2180,106 @@ export function SkillsView({
         )}
 
         {importErr && <span className="err">{importErr}</span>}
+      </ModalDialog>
+
+      {/* Batch Edit Skills Modal */}
+      <ModalDialog
+        open={batchSkillEditOpen}
+        title={`批量编辑 ${selectedVisibleSkills.length} 个 Skill 属性`}
+        confirmLabel="应用批量修改"
+        busy={batchSkillBusy}
+        onClose={() => setBatchSkillEditOpen(false)}
+        onConfirm={async () => {
+          setBatchSkillBusy(true);
+          try {
+            await onBatchSkills({
+              skillIds: selectedVisibleSkills,
+              action: 'update-meta',
+              patch: {
+                ...(batchSkSourceType ? { sourceType: batchSkSourceType } : {}),
+                ...(batchSkSourcePath.trim() ? { sourcePath: batchSkSourcePath.trim() } : {}),
+                ...(batchSkVersion.trim() ? { version: batchSkVersion.trim() } : {}),
+                ...(batchSkSummary.trim() ? { summary: batchSkSummary.trim() } : {}),
+              },
+            });
+            setBatchSkillEditOpen(false);
+          } finally {
+            setBatchSkillBusy(false);
+          }
+        }}
+      >
+        <div className="od-stack" style={{ '--od-gap': '12px' } as CSSProperties}>
+          <p className="small muted">
+            仅填写需要统一修改的字段，留空的字段将保持各 Skill 原有值，修改后自动重算整包 SHA-256 指纹。
+          </p>
+          <div className="grid-2" style={{ gap: '12px' }}>
+            <div className="field">
+              <label htmlFor="batchSkSrcType">来源分类（可选）</label>
+              <select
+                id="batchSkSrcType"
+                className="input"
+                value={batchSkSourceType}
+                onChange={(e) => setBatchSkSourceType(e.target.value as SkillSourceType | '')}
+              >
+                <option value="">（保持原分类）</option>
+                <option value="git-repo">GitHub 仓库</option>
+                <option value="host-local">Agent 宿主目录</option>
+                <option value="workspace">工作区目录</option>
+                <option value="folder-upload">本地目录上传</option>
+                <option value="manual">手动新建</option>
+                <option value="builtin">内置演示</option>
+              </select>
+            </div>
+            <div className="field">
+              <label htmlFor="batchSkVer">统一版本号（可选）</label>
+              <input
+                id="batchSkVer"
+                className="input mono"
+                value={batchSkVersion}
+                onChange={(e) => setBatchSkVersion(e.target.value)}
+                placeholder="如 1.2.0"
+              />
+            </div>
+          </div>
+          <div className="field">
+            <label htmlFor="batchSkPath">来源标识 / 路径（可选）</label>
+            <input
+              id="batchSkPath"
+              className="input mono"
+              value={batchSkSourcePath}
+              onChange={(e) => setBatchSkSourcePath(e.target.value)}
+              placeholder="如 owner/repo 或 ~/.claude/skills"
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="batchSkSummary">统一用途简介（可选）</label>
+            <input
+              id="batchSkSummary"
+              className="input"
+              value={batchSkSummary}
+              onChange={(e) => setBatchSkSummary(e.target.value)}
+              placeholder="留空则保持原有简介"
+            />
+          </div>
+        </div>
+      </ModalDialog>
+
+      {/* Batch Delete Skills Confirm */}
+      <ModalDialog
+        open={batchSkillDeleteOpen}
+        title={`批量移除 ${selectedVisibleSkills.length} 个 Skill？`}
+        confirmLabel="确认批量移除"
+        danger
+        busy={batchSkillBusy}
+        onClose={() => setBatchSkillDeleteOpen(false)}
+        onConfirm={async () => {
+          await runBatchSkillAction('delete');
+          setBatchSkillDeleteOpen(false);
+        }}
+      >
+        <p>
+          确认移除选中的 <b>{selectedVisibleSkills.length}</b> 个 Skill？移除后将从网关状态中删除并卸载关联工具。
+        </p>
       </ModalDialog>
 
       <ModalDialog

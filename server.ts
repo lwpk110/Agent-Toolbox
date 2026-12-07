@@ -20,17 +20,27 @@ import type {
   CodexTargetPlatform,
   ExposureMode,
   HostScope,
+  McpServerSourceType,
   MiddlewareId,
+  SkillHostOrigin,
   SkillSourceType,
   TransportProtocol,
-  WorkspaceSkillCandidate,
 } from './src/types/toolbox';
 import {
   classifySkillFile,
   gatewayStore,
-  normalizeSkillFilePath,
   parseSkillFrontmatter,
 } from './src/server/gatewayStore';
+import {
+  fetchGitHubSkillBundles,
+  listLocalSkillCandidates,
+  listWorkspaceSkillCandidates,
+  MAX_SKILL_BUNDLE_FILE_BYTES as MAX_WORKSPACE_FILE_BYTES,
+  parseGitHubRepoUrl,
+  readLocalSkillBundle,
+  readSkillDirectoryFromRoot,
+  scanGitHubRepoSkills,
+} from './src/server/skillDiscovery';
 import { downstreamPool } from './src/server/downstreamPool';
 import { getDaemonLockPath, removeDaemonLockIfOwner, writeDaemonLock } from './src/server/daemonLock';
 import {
@@ -730,6 +740,8 @@ async function installRegistryMcpb(pending: PendingImport, approvals: { trustedC
       name: String(basePayload.name), protocol: 'stdio', commandOrUrl: config.command,
       args, env, cwd: installDir, defaultMode: 'pinned', connectOnStart: false,
       trustedCommand: approvals.trustedCommand, allowCustomCommand: approvals.allowCustomCommand, approvedByUser: true,
+      sourceType: 'mcpb',
+      sourceLabel: pkg.serverName || String(basePayload.name),
       initialToolDesc: `通过已校验的 MCPB 包导入 ${String(basePayload.name)} 服务能力`,
     });
     if (result.error) throw new Error(result.error);
@@ -746,6 +758,10 @@ async function installRegistryMcpb(pending: PendingImport, approvals: { trustedC
   }
 }
 
+function getGitHubVaultToken(): string | undefined {
+  return gatewayStore.getVaultToken(['GITHUB_PERSONAL_TOKEN', 'GITHUB_TOKEN', 'GITHUB_SYNC_PAT']);
+}
+
 async function readRemoteMaterial(repoUrl: string, allowPrivateNetwork: boolean): Promise<string> {
   const suppliedUrl = repoUrl.trim();
   const githubBlob = suppliedUrl.match(
@@ -759,14 +775,20 @@ async function readRemoteMaterial(repoUrl: string, allowPrivateNetwork: boolean)
     const apiBase = (process.env.TOOLBOX_GITHUB_API_URL || 'https://api.github.com').replace(/\/$/, '');
     const allowGithubPrivate = allowPrivateNetwork || process.env.TOOLBOX_GITHUB_ALLOW_PRIVATE === 'true';
     await validateOutboundUrl(apiBase, { allowPrivateNetwork: allowGithubPrivate });
+    const githubToken = getGitHubVaultToken();
+    const configuredCustomApi = process.env.TOOLBOX_GITHUB_API_URL?.replace(/\/$/, '');
+    const isTrustedApi = apiBase === 'https://api.github.com' || (Boolean(configuredCustomApi) && apiBase === configuredCustomApi);
+    const headers: Record<string, string> = {
+      accept: 'application/vnd.github+json',
+      'user-agent': 'Agent-Toolbox',
+      ...(githubToken && isTrustedApi ? { authorization: `Bearer ${githubToken}` } : {}),
+    };
 
     const fetchRepoFile = async (owner: string, repo: string, filePath: string, ref?: string): Promise<string | null> => {
       const encodedPath = filePath.split('/').map(encodeURIComponent).join('/');
       const refSuffix = ref ? `?ref=${encodeURIComponent(ref)}` : '';
       const fileUrl = `${apiBase}/repos/${owner}/${repo}/contents/${encodedPath}${refSuffix}`;
-      const response = await guardedFetch(fileUrl, {
-        headers: { accept: 'application/vnd.github+json', 'user-agent': 'Agent-Toolbox' },
-      }, { allowPrivateNetwork: allowGithubPrivate });
+      const response = await guardedFetch(fileUrl, { headers }, { allowPrivateNetwork: allowGithubPrivate });
       if (!response.ok) return null;
       const body = await response.json() as { content?: string; encoding?: string };
       if (body.encoding === 'base64' && body.content) {
@@ -817,6 +839,30 @@ async function readRemoteMaterial(repoUrl: string, allowPrivateNetwork: boolean)
   return response.text();
 }
 
+function buildSkillPreviewFromBundle(
+  bundle: Awaited<ReturnType<typeof fetchGitHubSkillBundles>>['bundles'][number],
+  existingSkills: ReturnType<typeof gatewayStore.getSnapshot>['skills']
+) {
+  const existing = existingSkills.find((s) => s.id === bundle.id);
+  return {
+    name: bundle.name,
+    id: bundle.id,
+    version: bundle.version,
+    summary: bundle.summary,
+    kind: 'skill' as const,
+    hasScripts: bundle.hasScripts,
+    scriptPaths: bundle.scriptPaths,
+    alreadyImported: Boolean(existing),
+    existingVersion: existing?.version,
+    remoteSource: bundle.remoteSource,
+    files: bundle.files.map((file) => ({
+      path: file.path,
+      category: classifySkillFile(file.path).category,
+      sizeBytes: file.sizeBytes,
+    })),
+  };
+}
+
 app.post('/api/v1/import-assistant/preview', async (req, res) => {
   try {
     const allowPrivateNetwork = req.body?.allowPrivateNetwork === true;
@@ -828,12 +874,169 @@ app.post('/api/v1/import-assistant/preview', async (req, res) => {
       const remote = Array.isArray(entry?.remotes) ? entry.remotes[0] : undefined;
       if (!remote?.url && !entry?.url) registryPackage = registryPackageFromEntry(req.body.registryEntry);
     } else if (req.body?.repoUrl) {
-      material = await readRemoteMaterial(String(req.body.repoUrl), allowPrivateNetwork);
+      const repoUrl = String(req.body.repoUrl).trim();
+      const parsedGh = parseGitHubRepoUrl(repoUrl);
+      const githubToken = getGitHubVaultToken();
+      const existingSkills = gatewayStore.getSnapshot().skills;
+
+      // Direct GitHub Skill directory or SKILL.md blob URL: pull full directory bundle directly
+      if (parsedGh && (parsedGh.subdir || (parsedGh.blobPath && /skill\.md$/i.test(parsedGh.blobPath)))) {
+        const scan = await scanGitHubRepoSkills(repoUrl, {
+          allowPrivateNetwork,
+          githubToken,
+          existingSkills,
+        });
+        if (scan.candidates.length === 1) {
+          const fetched = await fetchGitHubSkillBundles(repoUrl, [scan.candidates[0].subdir], {
+            ref: scan.ref,
+            allowPrivateNetwork,
+            githubToken,
+          });
+          const bundle = fetched.bundles[0];
+          const confirmationId = crypto.randomUUID();
+          pendingImports.set(confirmationId, {
+            kind: 'skill',
+            payload: {
+              id: bundle.id,
+              version: bundle.version,
+              summary: bundle.summary,
+              skillMarkdown: bundle.skillMarkdown,
+              files: bundle.files.map((f) => ({ path: f.path, content: f.content })),
+              sourceType: 'git-repo',
+              sourcePath: bundle.sourcePath,
+              remoteSource: bundle.remoteSource,
+              lastSyncedAt: new Date().toISOString(),
+            },
+          });
+          sendOk(res, { confirmationId, preview: buildSkillPreviewFromBundle(bundle, existingSkills) });
+          return;
+        }
+        sendOk(res, {
+          confirmationId: null,
+          preview: {
+            kind: 'skill-collection',
+            repo: scan.repo,
+            repoUrl: scan.repoUrl,
+            ref: scan.ref,
+            commitSha: scan.commitSha,
+            candidates: scan.candidates,
+          },
+        });
+        return;
+      }
+
+      try {
+        material = await readRemoteMaterial(repoUrl, allowPrivateNetwork);
+      } catch (remoteErr) {
+        if (!parsedGh) throw remoteErr;
+        // Fallback: scan entire GitHub repository for Skill packages (.claude/skills, .agents/skills, skills/, etc.)
+        let scan: Awaited<ReturnType<typeof scanGitHubRepoSkills>>;
+        try {
+          scan = await scanGitHubRepoSkills(repoUrl, {
+            allowPrivateNetwork,
+            githubToken,
+            existingSkills,
+          });
+        } catch {
+          throw remoteErr;
+        }
+        if (scan.candidates.length === 1) {
+          const fetched = await fetchGitHubSkillBundles(repoUrl, [scan.candidates[0].subdir], {
+            ref: scan.ref,
+            allowPrivateNetwork,
+            githubToken,
+          });
+          const bundle = fetched.bundles[0];
+          const confirmationId = crypto.randomUUID();
+          pendingImports.set(confirmationId, {
+            kind: 'skill',
+            payload: {
+              id: bundle.id,
+              version: bundle.version,
+              summary: bundle.summary,
+              skillMarkdown: bundle.skillMarkdown,
+              files: bundle.files.map((f) => ({ path: f.path, content: f.content })),
+              sourceType: 'git-repo',
+              sourcePath: bundle.sourcePath,
+              remoteSource: bundle.remoteSource,
+              lastSyncedAt: new Date().toISOString(),
+            },
+          });
+          sendOk(res, { confirmationId, preview: buildSkillPreviewFromBundle(bundle, existingSkills) });
+          return;
+        }
+        sendOk(res, {
+          confirmationId: null,
+          preview: {
+            kind: 'skill-collection',
+            repo: scan.repo,
+            repoUrl: scan.repoUrl,
+            ref: scan.ref,
+            commitSha: scan.commitSha,
+            candidates: scan.candidates,
+          },
+        });
+        return;
+      }
     }
     const parsed = parseImportMaterial(material);
     const previewData = parsed.preview as Record<string, unknown>;
+    if (parsed.kind === 'skill' && req.body?.repoUrl) {
+      // If readRemoteMaterial hit root SKILL.md on a GitHub repo, upgrade to full directory bundle if tree API is available
+      const repoUrl = String(req.body.repoUrl).trim();
+      if (parseGitHubRepoUrl(repoUrl)) {
+        try {
+          const githubToken = getGitHubVaultToken();
+          const existingSkills = gatewayStore.getSnapshot().skills;
+          const scan = await scanGitHubRepoSkills(repoUrl, { allowPrivateNetwork, githubToken, existingSkills });
+          if (scan.candidates.length === 1) {
+            const fetched = await fetchGitHubSkillBundles(repoUrl, [scan.candidates[0].subdir], {
+              ref: scan.ref,
+              allowPrivateNetwork,
+              githubToken,
+            });
+            const bundle = fetched.bundles[0];
+            const confirmationId = crypto.randomUUID();
+            pendingImports.set(confirmationId, {
+              kind: 'skill',
+              payload: {
+                id: bundle.id,
+                version: bundle.version,
+                summary: bundle.summary,
+                skillMarkdown: bundle.skillMarkdown,
+                files: bundle.files.map((f) => ({ path: f.path, content: f.content })),
+                sourceType: 'git-repo',
+                sourcePath: bundle.sourcePath,
+                remoteSource: bundle.remoteSource,
+                lastSyncedAt: new Date().toISOString(),
+              },
+            });
+            sendOk(res, { confirmationId, preview: buildSkillPreviewFromBundle(bundle, existingSkills) });
+            return;
+          }
+        } catch {
+          // Keep single SKILL.md fallback if tree API is unavailable
+        }
+      }
+    }
     if (registryPackage && parsed.kind === 'server') {
       previewData.registryPackage = { ...registryPackage };
+    }
+    if (parsed.kind === 'server') {
+      const serverPayload = parsed.payload as Record<string, unknown>;
+      if (req.body?.registryEntry) {
+        const entry = (req.body.registryEntry as any)?.server || req.body.registryEntry;
+        serverPayload.sourceType = 'registry';
+        serverPayload.sourceLabel = typeof entry?.name === 'string' ? entry.name : '官方 Registry';
+      } else if (req.body?.repoUrl) {
+        const rawRepoUrl = String(req.body.repoUrl).trim();
+        const gh = parseGitHubRepoUrl(rawRepoUrl);
+        serverPayload.sourceType = 'git-repo';
+        serverPayload.sourceLabel = gh ? `${gh.owner}/${gh.repo}` : rawRepoUrl;
+      } else {
+        serverPayload.sourceType = 'json-import';
+        serverPayload.sourceLabel = '粘贴配置导入';
+      }
     }
     if (parsed.kind === 'server' && parsed.payload.protocol !== 'stdio') {
       await validateOutboundUrl(String(parsed.payload.commandOrUrl), {
@@ -926,7 +1129,10 @@ app.post('/api/v1/import-assistant/:id/confirm', async (req, res) => {
       return;
     }
   } else {
-    result = gatewayStore.createSkill(pending.payload as any);
+    result = gatewayStore.createSkill({
+      ...(pending.payload as any),
+      overwrite: req.body?.overwrite === true,
+    });
   }
   if (result.error) {
     sendErr(res, 400, 'IMPORT_CONFIRM_FAILED', result.error);
@@ -935,143 +1141,6 @@ app.post('/api/v1/import-assistant/:id/confirm', async (req, res) => {
   pendingImports.delete(req.params.id);
   sendOk(res, gatewayStore.getSnapshot(), pending.kind === 'server' ? { serverId: result.server?.id } : { skillId: result.skill?.id });
 });
-
-const IGNORED_SKILL_DIRS = new Set(['node_modules', '.git', 'dist', 'build', 'system_skills']);
-const MAX_WORKSPACE_FILE_BYTES = 200 * 1024;
-const MAX_WORKSPACE_FILES = 60;
-
-function readWorkspaceSkillDirectory(relativeDir: string): {
-  relativeDir?: string;
-  files?: Array<{ path: string; content: string; sizeBytes: number }>;
-  error?: string;
-} {
-  const cleanRel = normalizeSkillFilePath(relativeDir);
-  if (!cleanRel) {
-    return { error: '目录路径非法，仅允许 skills/ 下的相对路径。' };
-  }
-  const segs = cleanRel.split('/');
-  if (segs.some((s) => s.startsWith('.') || IGNORED_SKILL_DIRS.has(s))) {
-    return { error: '禁止导入受保护或隐藏目录。' };
-  }
-  if (!fs.existsSync(SKILLS_DIR)) {
-    return { error: '工作区不存在 skills/ 目录。' };
-  }
-
-  const realSkillsRoot = fs.realpathSync(SKILLS_DIR);
-  const candidateAbs = path.resolve(SKILLS_DIR, cleanRel);
-  if (!candidateAbs.startsWith(SKILLS_DIR + path.sep) || !fs.existsSync(candidateAbs)) {
-    return { error: `未找到工作区目录 skills/${cleanRel}。` };
-  }
-
-  const realTargetDir = fs.realpathSync(candidateAbs);
-  if (!realTargetDir.startsWith(realSkillsRoot + path.sep) || !fs.statSync(realTargetDir).isDirectory()) {
-    return { error: '目标目录超出允许的工作区范围。' };
-  }
-
-  const collected: Array<{ path: string; content: string; sizeBytes: number }> = [];
-
-  const walk = (currentDir: string, relPrefix: string, depth: number) => {
-    if (depth > 4 || collected.length >= MAX_WORKSPACE_FILES) return;
-    const entries = fs.readdirSync(currentDir, { withFileTypes: true });
-    for (const entry of entries) {
-      if (collected.length >= MAX_WORKSPACE_FILES) break;
-      if (entry.name.startsWith('.') || IGNORED_SKILL_DIRS.has(entry.name)) continue;
-
-      const absChild = path.join(currentDir, entry.name);
-      let realChild: string;
-      try {
-        realChild = fs.realpathSync(absChild);
-      } catch {
-        continue;
-      }
-      if (!realChild.startsWith(realTargetDir + path.sep)) continue;
-
-      const relChild = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
-      const stat = fs.statSync(realChild);
-      if (stat.isDirectory()) {
-        walk(realChild, relChild, depth + 1);
-      } else if (stat.isFile()) {
-        if (stat.size > MAX_WORKSPACE_FILE_BYTES) continue;
-        const buf = fs.readFileSync(realChild);
-        if (buf.includes(0)) continue; // Skip binary files
-        const normalizedRel = normalizeSkillFilePath(relChild);
-        if (!normalizedRel) continue;
-        collected.push({
-          path: normalizedRel,
-          content: buf.toString('utf8'),
-          sizeBytes: stat.size,
-        });
-      }
-    }
-  };
-
-  walk(realTargetDir, '', 0);
-  if (!collected.some((f) => f.path === 'SKILL.md')) {
-    return { error: `目录 skills/${cleanRel} 缺少必需的 SKILL.md 入口文件。` };
-  }
-
-  return { relativeDir: cleanRel, files: collected };
-}
-
-function listWorkspaceSkillCandidates(): WorkspaceSkillCandidate[] {
-  if (!fs.existsSync(SKILLS_DIR)) return [];
-  const realSkillsRoot = fs.realpathSync(SKILLS_DIR);
-  const importedIds = new Set(gatewayStore.getSnapshot().skills.map((s) => s.id));
-  const candidateRelDirs: string[] = [];
-
-  const scan = (dir: string, relPrefix: string, depth: number) => {
-    if (depth > 2) return;
-    const entries = fs.readdirSync(dir, { withFileTypes: true });
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      if (entry.name.startsWith('.') || IGNORED_SKILL_DIRS.has(entry.name)) continue;
-      const abs = path.join(dir, entry.name);
-      let realAbs: string;
-      try {
-        realAbs = fs.realpathSync(abs);
-      } catch {
-        continue;
-      }
-      if (!realAbs.startsWith(realSkillsRoot + path.sep)) continue;
-      const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
-      if (fs.existsSync(path.join(realAbs, 'SKILL.md'))) {
-        candidateRelDirs.push(rel);
-      } else {
-        scan(realAbs, rel, depth + 1);
-      }
-    }
-  };
-
-  scan(realSkillsRoot, '', 0);
-
-  const candidates: WorkspaceSkillCandidate[] = [];
-  for (const relDir of candidateRelDirs.sort()) {
-    const read = readWorkspaceSkillDirectory(relDir);
-    if (!read.files) continue;
-    const entryFile = read.files.find((f) => f.path === 'SKILL.md');
-    const fm = entryFile ? parseSkillFrontmatter(entryFile.content) : {};
-    const rawId = (fm.name || relDir.split('/').pop() || relDir)
-      .toLowerCase()
-      .replace(/[^a-z0-9-]+/g, '-')
-      .replace(/^-+|-+$/g, '');
-    const id = rawId || 'custom-skill';
-    candidates.push({
-      relativeDir: relDir,
-      id,
-      version: fm.version || '1.0.0',
-      summary: (fm.description || `工作区目录 skills/${relDir}`).slice(0, 180),
-      fileCount: read.files.length,
-      files: read.files.map((f) => ({
-        path: f.path,
-        category: classifySkillFile(f.path).category,
-        sizeBytes: f.sizeBytes,
-      })),
-      alreadyImported: importedIds.has(id),
-    });
-  }
-
-  return candidates;
-}
 
 /* ---------- Health ---------- */
 app.get('/health', (_req, res) => {
@@ -1285,6 +1354,8 @@ app.post('/api/v1/hosts/codex/import-servers', async (req, res) => {
       env: Object.keys(srv.env).length ? srv.env : undefined,
       headers: Object.keys(srv.httpHeaders).length ? srv.httpHeaders : undefined,
       defaultMode,
+      sourceType: 'agent-host',
+      sourceLabel: 'Codex CLI',
       initialToolDesc: `从 Codex config.toml 导入的 ${srv.name} 服务`,
     });
     if (created.server) {
@@ -1370,8 +1441,24 @@ app.post('/api/v1/servers/import-json', async (req, res) => {
   });
 });
 
+const ALLOWED_SERVER_SOURCE_TYPES: McpServerSourceType[] = [
+  'builtin',
+  'git-repo',
+  'registry',
+  'agent-host',
+  'json-import',
+  'manual',
+  'mcpb',
+];
+
+function sanitizeServerSourceType(raw: unknown): McpServerSourceType | undefined {
+  return typeof raw === 'string' && ALLOWED_SERVER_SOURCE_TYPES.includes(raw as McpServerSourceType)
+    ? (raw as McpServerSourceType)
+    : undefined;
+}
+
 app.post('/api/v1/servers', async (req, res) => {
-  const { name, protocol, commandOrUrl, cwd, args, env, headers, defaultMode, secretRef, connectOnStart, allowPrivateNetwork, initialToolName, initialToolDesc, trustedCommand, allowCustomCommand } =
+  const { name, protocol, commandOrUrl, cwd, args, env, headers, defaultMode, secretRef, connectOnStart, allowPrivateNetwork, initialToolName, initialToolDesc, trustedCommand, allowCustomCommand, sourceType, sourceLabel, sourceGroup } =
     req.body || {};
   if (typeof name !== 'string' || !name.trim()) {
     sendErr(res, 400, 'INVALID_NAME', '请填写 MCP Server 命名空间名称。');
@@ -1406,6 +1493,9 @@ app.post('/api/v1/servers', async (req, res) => {
     trustedCommand: trustedCommand === true,
     allowCustomCommand: allowCustomCommand === true,
     approvedByUser: true,
+    sourceType: sanitizeServerSourceType(sourceType) || 'manual',
+    sourceLabel: typeof sourceLabel === 'string' ? sourceLabel : undefined,
+    sourceGroup: typeof sourceGroup === 'string' ? sourceGroup : undefined,
   });
   if (result.error) {
     sendErr(res, 400, 'SERVER_CREATE_FAILED', result.error);
@@ -1417,8 +1507,86 @@ app.post('/api/v1/servers', async (req, res) => {
   sendOk(res, gatewayStore.getSnapshot());
 });
 
+app.post('/api/v1/servers/batch', async (req, res) => {
+  const serverIds = Array.isArray(req.body?.serverIds)
+    ? req.body.serverIds.map((id: unknown) => String(id).trim()).filter(Boolean)
+    : [];
+  const action = req.body?.action;
+  if (serverIds.length === 0) {
+    sendErr(res, 400, 'INVALID_BATCH', '请至少选择一个 MCP Server。');
+    return;
+  }
+  if (!['enable', 'disable', 'set-tools-mode', 'update-meta', 'delete'].includes(action)) {
+    sendErr(res, 400, 'INVALID_BATCH_ACTION', '不支持的批量操作类型。');
+    return;
+  }
+
+  let affectedCount = 0;
+  if (action === 'set-tools-mode') {
+    const mode = req.body?.mode;
+    if (mode !== 'pinned' && mode !== 'lazy') {
+      sendErr(res, 400, 'INVALID_MODE', '加载方式仅支持 pinned 或 lazy。');
+      return;
+    }
+    for (const id of serverIds) {
+      if (gatewayStore.setServerToolsMode(id, mode)) affectedCount += 1;
+    }
+  } else if (action === 'enable' || action === 'disable') {
+    const enabled = action === 'enable';
+    for (const id of serverIds) {
+      const resUpdate = gatewayStore.updateServer(id, { enabled });
+      if (!resUpdate.error) affectedCount += 1;
+    }
+  } else if (action === 'update-meta') {
+    const sourceType = sanitizeServerSourceType(req.body?.sourceType);
+    const sourceLabel = typeof req.body?.sourceLabel === 'string' ? req.body.sourceLabel : undefined;
+    const sourceGroup = typeof req.body?.sourceGroup === 'string' ? req.body.sourceGroup : undefined;
+    for (const id of serverIds) {
+      const resUpdate = gatewayStore.updateServer(id, { sourceType, sourceLabel, sourceGroup });
+      if (!resUpdate.error) affectedCount += 1;
+    }
+  } else if (action === 'delete') {
+    for (const id of serverIds) {
+      if (gatewayStore.deleteServer(id)) affectedCount += 1;
+    }
+  }
+
+  sendOk(res, gatewayStore.getSnapshot(), { affectedCount });
+});
+
+app.post('/api/v1/tools/batch', (req, res) => {
+  const toolNames = Array.isArray(req.body?.toolNames)
+    ? req.body.toolNames.map((n: unknown) => String(n).trim()).filter(Boolean)
+    : [];
+  const { mode, hitl } = req.body || {};
+  if (toolNames.length === 0) {
+    sendErr(res, 400, 'INVALID_BATCH', '请至少选择一个工具。');
+    return;
+  }
+  const patch: { mode?: ExposureMode; hitl?: boolean } = {};
+  if (mode !== undefined) {
+    if (mode !== 'pinned' && mode !== 'lazy') {
+      sendErr(res, 400, 'INVALID_MODE', '加载方式仅支持 pinned 或 lazy。');
+      return;
+    }
+    patch.mode = mode;
+  }
+  if (hitl !== undefined) {
+    if (typeof hitl !== 'boolean') {
+      sendErr(res, 400, 'INVALID_HITL', 'HITL 开关必须为布尔值。');
+      return;
+    }
+    patch.hitl = hitl;
+  }
+  let affectedCount = 0;
+  for (const name of toolNames) {
+    if (gatewayStore.updateTool(name, patch)) affectedCount += 1;
+  }
+  sendOk(res, gatewayStore.getSnapshot(), { affectedCount });
+});
+
 app.patch('/api/v1/servers/:id', async (req, res) => {
-  const { protocol, commandOrUrl, cwd, args, env, headers, enabled, secretRef, allowPrivateNetwork, trustedCommand, allowCustomCommand } = req.body || {};
+  const { protocol, commandOrUrl, cwd, args, env, headers, enabled, secretRef, allowPrivateNetwork, trustedCommand, allowCustomCommand, sourceType, sourceLabel, sourceGroup } = req.body || {};
   const current = gatewayStore.getSnapshot().servers.find(server => server.id === req.params.id);
   if (current && (protocol || current.protocol) !== 'stdio') {
     try { await validateOutboundUrl(commandOrUrl || current.commandOrUrl, { allowPrivateNetwork: typeof allowPrivateNetwork === 'boolean' ? allowPrivateNetwork : current.allowPrivateNetwork }); } catch (error) { sendErr(res, 400, 'INVALID_ENDPOINT', (error as Error).message); return; }
@@ -1435,6 +1603,9 @@ app.patch('/api/v1/servers/:id', async (req, res) => {
     secretRef: typeof secretRef === 'string' ? secretRef : undefined,
     trustedCommand: typeof trustedCommand === 'boolean' ? trustedCommand : undefined,
     allowCustomCommand: typeof allowCustomCommand === 'boolean' ? allowCustomCommand : undefined,
+    sourceType: sanitizeServerSourceType(sourceType),
+    sourceLabel: typeof sourceLabel === 'string' ? sourceLabel : undefined,
+    sourceGroup: typeof sourceGroup === 'string' ? sourceGroup : undefined,
     approvedByUser: true,
   });
   if (result.error) {
@@ -1537,16 +1708,41 @@ app.post('/api/v1/quarantine/simulate', (req, res) => {
 });
 
 app.get('/api/v1/skills/workspace-candidates', (_req, res) => {
-  sendOk(res, listWorkspaceSkillCandidates());
+  sendOk(res, listWorkspaceSkillCandidates(ROOT_DIR, gatewayStore.getSnapshot().skills));
+});
+
+app.get('/api/v1/skills/local-candidates', (req, res) => {
+  const rawOrigins = typeof req.query.origins === 'string'
+    ? req.query.origins.split(',').map((s) => s.trim()).filter(Boolean)
+    : [];
+  const validOrigins: SkillHostOrigin[] = [
+    'workspace-skills',
+    'workspace-claude',
+    'workspace-agents',
+    'user-claude',
+    'user-codex',
+    'user-agents',
+  ];
+  const filteredOrigins = rawOrigins.filter((o): o is SkillHostOrigin =>
+    validOrigins.includes(o as SkillHostOrigin)
+  );
+  sendOk(
+    res,
+    listLocalSkillCandidates(
+      ROOT_DIR,
+      gatewayStore.getSnapshot().skills,
+      filteredOrigins.length > 0 ? filteredOrigins : undefined
+    )
+  );
 });
 
 app.post('/api/v1/skills/import-directory', (req, res) => {
-  const { relativeDir, id, version, summary, toolName } = req.body || {};
+  const { relativeDir, id, version, summary, toolName, overwrite } = req.body || {};
   if (typeof relativeDir !== 'string' || !relativeDir.trim()) {
     sendErr(res, 400, 'INVALID_DIRECTORY', '请指定要导入的工作区 Skill 目录路径。');
     return;
   }
-  const read = readWorkspaceSkillDirectory(relativeDir);
+  const read = readSkillDirectoryFromRoot(SKILLS_DIR, relativeDir, 'skills/');
   if (read.error || !read.files || !read.relativeDir) {
     sendErr(res, 400, 'DIRECTORY_READ_FAILED', read.error || '无法读取工作区 Skill 目录。');
     return;
@@ -1572,6 +1768,14 @@ app.post('/api/v1/skills/import-directory', (req, res) => {
     files: read.files.map((f) => ({ path: f.path, content: f.content })),
     sourceType: 'workspace',
     sourcePath: `skills/${read.relativeDir}`,
+    hostSource: {
+      origin: 'workspace-skills',
+      originLabel: '工作区 skills/',
+      relativeDir: read.relativeDir,
+      displayPath: `skills/${read.relativeDir}`,
+    },
+    lastSyncedAt: new Date().toISOString(),
+    overwrite: overwrite === true,
   });
   if (result.error) {
     sendErr(res, 400, 'SKILL_IMPORT_FAILED', result.error);
@@ -1580,8 +1784,327 @@ app.post('/api/v1/skills/import-directory', (req, res) => {
   sendOk(res, gatewayStore.getSnapshot(), { skillId: result.skill?.id });
 });
 
+app.post('/api/v1/skills/import-local', (req, res) => {
+  const rawItems = Array.isArray(req.body?.items)
+    ? req.body.items
+    : req.body?.origin && req.body?.relativeDir
+      ? [req.body]
+      : [];
+  if (rawItems.length === 0) {
+    sendErr(res, 400, 'INVALID_LOCAL_IMPORT', '请选择至少一个本机或工作区 Skill 目录。');
+    return;
+  }
+  const overwrite = req.body?.overwrite === true;
+  const validOrigins = new Set<SkillHostOrigin>([
+    'workspace-skills',
+    'workspace-claude',
+    'workspace-agents',
+    'user-claude',
+    'user-codex',
+    'user-agents',
+  ]);
+  const importedIds: string[] = [];
+  const skipped: Array<{ id: string; reason: string }> = [];
+
+  for (const item of rawItems) {
+    const origin = item?.origin as SkillHostOrigin;
+    const relativeDir = typeof item?.relativeDir === 'string' ? item.relativeDir : '';
+    if (!validOrigins.has(origin) || !relativeDir.trim()) {
+      sendErr(res, 400, 'INVALID_LOCAL_IMPORT', '存在非法的本机 Skill 来源或路径。');
+      return;
+    }
+    const bundle = readLocalSkillBundle(ROOT_DIR, origin, relativeDir);
+    if (bundle.error || !bundle.files || !bundle.id) {
+      sendErr(res, 400, 'LOCAL_READ_FAILED', bundle.error || '无法读取本机 Skill 目录。');
+      return;
+    }
+    const targetId = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : bundle.id;
+    const result = gatewayStore.createSkill({
+      id: targetId,
+      version: bundle.version,
+      summary: bundle.summary,
+      skillMarkdown: bundle.skillMarkdown,
+      files: bundle.files.map((f) => ({ path: f.path, content: f.content })),
+      sourceType: origin === 'workspace-skills' ? 'workspace' : 'host-local',
+      sourcePath: bundle.displayPath,
+      hostSource: bundle.hostSource,
+      lastSyncedAt: new Date().toISOString(),
+      overwrite: item.overwrite === true || overwrite,
+    });
+    if (result.error) {
+      if (rawItems.length === 1) {
+        sendErr(res, 400, 'SKILL_IMPORT_FAILED', result.error);
+        return;
+      }
+      skipped.push({ id: targetId, reason: result.error });
+    } else if (result.skill) {
+      importedIds.push(result.skill.id);
+    }
+  }
+
+  if (importedIds.length === 0 && skipped.length > 0) {
+    sendErr(res, 400, 'SKILL_IMPORT_FAILED', skipped[0].reason);
+    return;
+  }
+
+  sendOk(res, gatewayStore.getSnapshot(), { importedIds, skipped });
+});
+
+app.post('/api/v1/skills/remote-scan', async (req, res) => {
+  const repoUrl = typeof req.body?.repoUrl === 'string' ? req.body.repoUrl.trim() : '';
+  if (!repoUrl) {
+    sendErr(res, 400, 'INVALID_REPO_URL', '请提供 GitHub 仓库或子目录 URL。');
+    return;
+  }
+  const allowPrivateNetwork = req.body?.allowPrivateNetwork === true;
+  try {
+    const result = await scanGitHubRepoSkills(repoUrl, {
+      allowPrivateNetwork,
+      githubToken: getGitHubVaultToken(),
+      existingSkills: gatewayStore.getSnapshot().skills,
+    });
+    sendOk(res, result);
+  } catch (error) {
+    sendErr(res, 400, 'REMOTE_SCAN_FAILED', (error as Error).message);
+  }
+});
+
+app.post('/api/v1/skills/import-remote', async (req, res) => {
+  const repoUrl = typeof req.body?.repoUrl === 'string' ? req.body.repoUrl.trim() : '';
+  const ref = typeof req.body?.ref === 'string' && req.body.ref.trim() ? req.body.ref.trim() : undefined;
+  const subdirs = Array.isArray(req.body?.subdirs)
+    ? req.body.subdirs.map((s: unknown) => String(s ?? ''))
+    : [];
+  const allowPrivateNetwork = req.body?.allowPrivateNetwork === true;
+  const overwrite = req.body?.overwrite === true;
+
+  if (!repoUrl || subdirs.length === 0) {
+    sendErr(res, 400, 'INVALID_REMOTE_IMPORT', '请提供仓库 URL 并至少选择一个 Skill。');
+    return;
+  }
+
+  try {
+    const fetched = await fetchGitHubSkillBundles(repoUrl, subdirs, {
+      ref,
+      allowPrivateNetwork,
+      githubToken: getGitHubVaultToken(),
+    });
+    const importedIds: string[] = [];
+    const skipped: Array<{ id: string; reason: string }> = [];
+    const syncedAt = new Date().toISOString();
+
+    for (const bundle of fetched.bundles) {
+      const result = gatewayStore.createSkill({
+        id: bundle.id,
+        version: bundle.version,
+        summary: bundle.summary,
+        skillMarkdown: bundle.skillMarkdown,
+        files: bundle.files.map((f) => ({ path: f.path, content: f.content })),
+        sourceType: 'git-repo',
+        sourcePath: bundle.sourcePath,
+        remoteSource: bundle.remoteSource,
+        lastSyncedAt: syncedAt,
+        overwrite,
+      });
+      if (result.error) {
+        if (fetched.bundles.length === 1) {
+          sendErr(res, 400, 'SKILL_IMPORT_FAILED', result.error);
+          return;
+        }
+        skipped.push({ id: bundle.id, reason: result.error });
+      } else if (result.skill) {
+        importedIds.push(result.skill.id);
+      }
+    }
+
+    if (importedIds.length === 0 && skipped.length > 0) {
+      sendErr(res, 400, 'SKILL_IMPORT_FAILED', skipped[0].reason);
+      return;
+    }
+
+    sendOk(res, gatewayStore.getSnapshot(), { importedIds, skipped });
+  } catch (error) {
+    sendErr(res, 400, 'REMOTE_IMPORT_FAILED', (error as Error).message);
+  }
+});
+
+async function syncSkillById(skillId: string): Promise<{
+  skillId: string;
+  updated: boolean;
+  previousFingerprint: string;
+  fingerprint: string;
+}> {
+  const skill = gatewayStore.getSnapshot().skills.find((s) => s.id === skillId);
+  if (!skill) {
+    throw Object.assign(new Error('未找到指定 Skill。'), { statusCode: 404, code: 'SKILL_NOT_FOUND' });
+  }
+  const previousFingerprint = skill.fingerprint;
+
+  if (skill.remoteSource) {
+    const { repoUrl, ref, subdir, allowPrivateNetwork } = skill.remoteSource;
+    const fetched = await fetchGitHubSkillBundles(repoUrl, [subdir], {
+      ref,
+      allowPrivateNetwork: Boolean(allowPrivateNetwork),
+      githubToken: getGitHubVaultToken(),
+    });
+    const bundle = fetched.bundles[0];
+    if (!bundle) {
+      throw new Error('远端仓库中已找不到该 Skill 目录。');
+    }
+    const result = gatewayStore.createSkill({
+      id: skill.id,
+      version: bundle.version,
+      summary: bundle.summary,
+      skillMarkdown: bundle.skillMarkdown,
+      files: bundle.files.map((f) => ({ path: f.path, content: f.content })),
+      sourceType: 'git-repo',
+      sourcePath: bundle.sourcePath,
+      remoteSource: bundle.remoteSource,
+      lastSyncedAt: new Date().toISOString(),
+      overwrite: true,
+    });
+    if (result.error || !result.skill) {
+      throw new Error(result.error || '同步更新失败。');
+    }
+    return {
+      skillId: result.skill.id,
+      updated: result.skill.fingerprint !== previousFingerprint,
+      previousFingerprint,
+      fingerprint: result.skill.fingerprint,
+    };
+  }
+
+  if (skill.hostSource) {
+    const bundle = readLocalSkillBundle(
+      ROOT_DIR,
+      skill.hostSource.origin,
+      skill.hostSource.relativeDir
+    );
+    if (bundle.error || !bundle.files) {
+      throw new Error(bundle.error || '无法读取本机来源目录。');
+    }
+    const result = gatewayStore.createSkill({
+      id: skill.id,
+      version: bundle.version,
+      summary: bundle.summary,
+      skillMarkdown: bundle.skillMarkdown,
+      files: bundle.files.map((f) => ({ path: f.path, content: f.content })),
+      sourceType: skill.sourceType,
+      sourcePath: bundle.displayPath,
+      hostSource: bundle.hostSource,
+      lastSyncedAt: new Date().toISOString(),
+      overwrite: true,
+    });
+    if (result.error || !result.skill) {
+      throw new Error(result.error || '同步更新失败。');
+    }
+    return {
+      skillId: result.skill.id,
+      updated: result.skill.fingerprint !== previousFingerprint,
+      previousFingerprint,
+      fingerprint: result.skill.fingerprint,
+    };
+  }
+
+  throw Object.assign(
+    new Error('该 Skill 为手动或本地上传创建，未绑定可同步的仓库或宿主目录。'),
+    { code: 'SKILL_NO_UPSTREAM' }
+  );
+}
+
+app.post('/api/v1/skills/:id/sync', async (req, res) => {
+  try {
+    const outcome = await syncSkillById(req.params.id);
+    sendOk(res, gatewayStore.getSnapshot(), outcome);
+  } catch (error: any) {
+    sendErr(res, error?.statusCode || 400, error?.code || 'SKILL_SYNC_FAILED', error?.message || '同步失败。');
+  }
+});
+
+const ALLOWED_SKILL_SOURCE_TYPES: SkillSourceType[] = [
+  'builtin',
+  'folder-upload',
+  'workspace',
+  'manual',
+  'git-repo',
+  'host-local',
+  'package',
+];
+
+app.post('/api/v1/skills/batch', async (req, res) => {
+  const skillIds = Array.isArray(req.body?.skillIds)
+    ? req.body.skillIds.map((id: unknown) => String(id).trim()).filter(Boolean)
+    : [];
+  const action = req.body?.action;
+  if (skillIds.length === 0) {
+    sendErr(res, 400, 'INVALID_BATCH', '请至少选择一个 Skill。');
+    return;
+  }
+  if (!['mount', 'unmount', 'update-meta', 'delete', 'sync'].includes(action)) {
+    sendErr(res, 400, 'INVALID_BATCH_ACTION', '不支持的 Skill 批量操作。');
+    return;
+  }
+
+  let affectedCount = 0;
+  const skipped: Array<{ id: string; reason: string }> = [];
+
+  if (action === 'mount') {
+    const host = typeof req.body?.host === 'string' && req.body.host.trim() ? req.body.host.trim() : 'Claude Code';
+    for (const id of skillIds) {
+      if (gatewayStore.mountSkill(id, host)) affectedCount += 1;
+      else skipped.push({ id, reason: '未找到或工具名与已挂载工具冲突' });
+    }
+  } else if (action === 'unmount') {
+    for (const id of skillIds) {
+      if (gatewayStore.unmountSkill(id)) affectedCount += 1;
+    }
+  } else if (action === 'delete') {
+    for (const id of skillIds) {
+      const del = gatewayStore.deleteSkill(id);
+      if (del.ok) affectedCount += 1;
+      else skipped.push({ id, reason: del.error || '删除失败' });
+    }
+  } else if (action === 'update-meta') {
+    const rawPatch = req.body?.patch && typeof req.body.patch === 'object' ? req.body.patch : {};
+    const safeSourceType =
+      typeof rawPatch.sourceType === 'string' && ALLOWED_SKILL_SOURCE_TYPES.includes(rawPatch.sourceType as SkillSourceType)
+        ? (rawPatch.sourceType as SkillSourceType)
+        : undefined;
+    for (const id of skillIds) {
+      const updated = gatewayStore.updateSkillMeta(id, {
+        version: typeof rawPatch.version === 'string' ? rawPatch.version : undefined,
+        summary: typeof rawPatch.summary === 'string' ? rawPatch.summary : undefined,
+        sourceType: safeSourceType,
+        sourcePath: typeof rawPatch.sourcePath === 'string' ? rawPatch.sourcePath : undefined,
+      });
+      if (!updated.error) affectedCount += 1;
+      else skipped.push({ id, reason: updated.error });
+    }
+  } else if (action === 'sync') {
+    for (const id of skillIds) {
+      try {
+        await syncSkillById(id);
+        affectedCount += 1;
+      } catch (err) {
+        skipped.push({ id, reason: (err as Error).message });
+      }
+    }
+  }
+
+  sendOk(res, gatewayStore.getSnapshot(), { affectedCount, skipped });
+});
+
+app.delete('/api/v1/skills/:id', (req, res) => {
+  const result = gatewayStore.deleteSkill(req.params.id);
+  if (!result.ok) {
+    sendErr(res, 404, 'SKILL_NOT_FOUND', result.error || '未找到指定 Skill。');
+    return;
+  }
+  sendOk(res, gatewayStore.getSnapshot());
+});
+
 app.post('/api/v1/skills', (req, res) => {
-  const { id, version, summary, skillMarkdown, toolName, files, sourceType, sourcePath } = req.body || {};
+  const { id, version, summary, skillMarkdown, toolName, files, sourceType, sourcePath, overwrite } = req.body || {};
   const hasFilesArray = Array.isArray(files) && files.length > 0;
   if (typeof id !== 'string' || !id.trim()) {
     sendErr(res, 400, 'INVALID_SKILL', '请填写 Skill 标识名称。');
@@ -1591,7 +2114,15 @@ app.post('/api/v1/skills', (req, res) => {
     sendErr(res, 400, 'INVALID_SKILL', '请提供 SKILL.md 正文或包含 SKILL.md 的目录文件列表。');
     return;
   }
-  const allowedSourceTypes: SkillSourceType[] = ['builtin', 'folder-upload', 'workspace', 'manual'];
+  const allowedSourceTypes: SkillSourceType[] = [
+    'builtin',
+    'folder-upload',
+    'workspace',
+    'manual',
+    'git-repo',
+    'host-local',
+    'package',
+  ];
   const safeSourceType: SkillSourceType | undefined =
     typeof sourceType === 'string' && allowedSourceTypes.includes(sourceType as SkillSourceType)
       ? (sourceType as SkillSourceType)
@@ -1606,6 +2137,7 @@ app.post('/api/v1/skills', (req, res) => {
     files: hasFilesArray ? files : undefined,
     sourceType: safeSourceType,
     sourcePath: typeof sourcePath === 'string' ? sourcePath : undefined,
+    overwrite: overwrite === true,
   });
   if (result.error) {
     sendErr(res, 400, 'SKILL_CREATE_FAILED', result.error);
@@ -1997,7 +2529,7 @@ function openMcpEventResponse(res: express.Response) {
 }
 
 gatewayStore.events.on('gateway-event', ({ type }: { type: string }) => {
-  if (['skill.mounted', 'skill.unmounted', 'skill.updated', 'tool.updated', 'host.scope_changed', 'settings.changed',
+  if (['skill.mounted', 'skill.unmounted', 'skill.updated', 'skill.deleted', 'tool.updated', 'host.scope_changed', 'settings.changed',
     'server.added', 'server.updated', 'server.deleted', 'server.disconnected', 'quarantine.detected', 'quarantine.resolved'].includes(type)) {
     mcpSessions.broadcast({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
   }

@@ -107,6 +107,15 @@ export interface QuarantineRecord {
   detectedAt: string;
 }
 
+export type McpServerSourceType =
+  | 'builtin'
+  | 'git-repo'
+  | 'registry'
+  | 'agent-host'
+  | 'json-import'
+  | 'manual'
+  | 'mcpb';
+
 export interface McpServer {
   id: string;
   name: string;
@@ -127,6 +136,9 @@ export interface McpServer {
   fingerprint: string;
   secretRef?: string;
   origin?: DataOrigin;
+  sourceType?: McpServerSourceType;
+  sourceLabel?: string;
+  sourceGroup?: string;
   tools: McpTool[];
   resources: McpResource[];
   resourceTemplates: McpResourceTemplate[];
@@ -152,7 +164,38 @@ export interface DownstreamHealth {
 }
 
 export type SkillFileCategory = 'entry' | 'script' | 'reference' | 'template' | 'asset' | 'readme';
-export type SkillSourceType = 'builtin' | 'folder-upload' | 'workspace' | 'manual';
+export type SkillSourceType =
+  | 'builtin'
+  | 'folder-upload'
+  | 'workspace'
+  | 'manual'
+  | 'git-repo'
+  | 'host-local'
+  | 'package';
+
+export type SkillHostOrigin =
+  | 'workspace-skills'
+  | 'workspace-claude'
+  | 'workspace-agents'
+  | 'user-claude'
+  | 'user-codex'
+  | 'user-agents';
+
+export interface SkillRemoteSource {
+  repo: string;
+  repoUrl: string;
+  ref: string;
+  commitSha?: string;
+  subdir: string;
+  allowPrivateNetwork?: boolean;
+}
+
+export interface SkillHostSource {
+  origin: SkillHostOrigin;
+  originLabel: string;
+  relativeDir: string;
+  displayPath: string;
+}
 
 export interface SkillAttachedTool {
   inputSchema?: Record<string, unknown>;
@@ -190,6 +233,40 @@ export interface WorkspaceSkillCandidate {
     sizeBytes: number;
   }>;
   alreadyImported: boolean;
+  origin?: SkillHostOrigin;
+  originLabel?: string;
+  displayPath?: string;
+  hasScripts?: boolean;
+  scriptPaths?: string[];
+  existingVersion?: string;
+  existingSourceType?: SkillSourceType;
+}
+
+export interface RemoteSkillCandidate {
+  id: string;
+  name: string;
+  version: string;
+  summary: string;
+  subdir: string;
+  fileCount: number;
+  hasScripts: boolean;
+  scriptPaths: string[];
+  files: Array<{
+    path: string;
+    category: SkillFileCategory;
+    sizeBytes: number;
+  }>;
+  alreadyImported: boolean;
+  existingVersion?: string;
+  existingSourceType?: SkillSourceType;
+}
+
+export interface RemoteSkillScanResult {
+  repo: string;
+  repoUrl: string;
+  ref: string;
+  commitSha?: string;
+  candidates: RemoteSkillCandidate[];
 }
 
 export interface DualLayerSkill {
@@ -208,6 +285,9 @@ export interface DualLayerSkill {
   files: SkillFileEntry[];
   sourceType: SkillSourceType;
   sourcePath?: string;
+  remoteSource?: SkillRemoteSource;
+  hostSource?: SkillHostSource;
+  lastSyncedAt?: string;
   tokenBreakdown: SkillTokenBreakdown;
 }
 

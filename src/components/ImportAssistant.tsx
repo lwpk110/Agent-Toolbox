@@ -55,6 +55,8 @@ export function ImportAssistant({
   const [trustedCommand, setTrustedCommand] = useState(false);
   const [allowCustomCommand, setAllowCustomCommand] = useState(false);
   const [selectedOptionalKeys, setSelectedOptionalKeys] = useState<string[]>([]);
+  const [selectedSkillSubdirs, setSelectedSkillSubdirs] = useState<string[]>([]);
+  const [overwriteSkill, setOverwriteSkill] = useState(false);
   const [fillKeyModal, setFillKeyModal] = useState<{ key: string; serviceName?: string } | null>(null);
 
   async function submit(input: { material?: string; repoUrl?: string; registryEntry?: unknown }) {
@@ -63,8 +65,23 @@ export function ImportAssistant({
     setTrustedCommand(false);
     setAllowCustomCommand(false);
     setSelectedOptionalKeys([]);
+    setSelectedSkillSubdirs([]);
+    setOverwriteSkill(false);
     try {
-      setPreview(await api.previewImport({ ...input, allowPrivateNetwork }));
+      const nextPreview = await api.previewImport({ ...input, allowPrivateNetwork });
+      setPreview(nextPreview);
+      if (nextPreview?.preview?.kind === 'skill-collection' && Array.isArray(nextPreview.preview.candidates)) {
+        const defaults = nextPreview.preview.candidates
+          .filter((c: any) => !c.alreadyImported)
+          .map((c: any) => String(c.subdir));
+        setSelectedSkillSubdirs(
+          defaults.length > 0
+            ? defaults
+            : nextPreview.preview.candidates[0]
+              ? [String(nextPreview.preview.candidates[0].subdir)]
+              : []
+        );
+      }
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -86,8 +103,12 @@ export function ImportAssistant({
   }
 
   const p = preview?.preview;
-  const previewTitle = p?.name || p?.id || '待导入项目';
-  const previewKindLabel = p?.protocol ? `MCP 服务 (${p.protocol})` : 'Skill 技能包';
+  const previewTitle = p?.name || p?.id || p?.repo || '待导入项目';
+  const previewKindLabel = p?.protocol
+    ? `MCP 服务 (${p.protocol})`
+    : p?.kind === 'skill-collection'
+      ? `Skill 合集 (${Array.isArray(p?.candidates) ? p.candidates.length : 0} 个)`
+      : 'Skill 技能包';
 
   return (
     <section className="box" aria-labelledby="import-assistant-title">
@@ -287,7 +308,108 @@ export function ImportAssistant({
                 <span className="small muted mono">{p.commandOrUrl || ''}</span>
               </div>
 
-              <pre className="code">{JSON.stringify(p, null, 2)}</pre>
+              {p.kind === 'skill-collection' && Array.isArray(p.candidates) ? (
+                <div className="od-stack" style={{ '--od-gap': '8px' } as CSSProperties}>
+                  <div className="od-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
+                    <span className="small muted">
+                      仓库 <span className="mono">{p.repo}@{p.ref}</span> 检测到多个 Skill，请勾选要导入到 Skill 中心的目录包：
+                    </span>
+                    <div className="od-row" style={{ '--od-gap': '6px' } as CSSProperties}>
+                      <button
+                        type="button"
+                        className="chip-btn"
+                        onClick={() => setSelectedSkillSubdirs(p.candidates.map((c: any) => String(c.subdir)))}
+                      >
+                        全选
+                      </button>
+                      <button
+                        type="button"
+                        className="chip-btn"
+                        onClick={() => setSelectedSkillSubdirs([])}
+                      >
+                        清空
+                      </button>
+                    </div>
+                  </div>
+                  <div className="od-stack" style={{ '--od-gap': '6px', maxHeight: '220px', overflowY: 'auto' } as CSSProperties}>
+                    {p.candidates.map((cand: any) => {
+                      const checked = selectedSkillSubdirs.includes(cand.subdir);
+                      return (
+                        <label
+                          key={cand.subdir || cand.id}
+                          className="list-row"
+                          style={{ border: '1px solid var(--line)', borderRadius: 'var(--r)', padding: '8px 10px', cursor: 'pointer' }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) => {
+                              setSelectedSkillSubdirs((prev) =>
+                                e.target.checked
+                                  ? [...prev, cand.subdir]
+                                  : prev.filter((item) => item !== cand.subdir)
+                              );
+                            }}
+                          />
+                          <div className="od-fill">
+                            <div className="od-row" style={{ '--od-gap': '6px', flexWrap: 'wrap' } as CSSProperties}>
+                              <span className="mono" style={{ fontWeight: 600 }}>{cand.id}</span>
+                              <span className="tag mono">v{cand.version}</span>
+                              {cand.subdir && <span className="small muted mono">{cand.subdir}</span>}
+                              {cand.hasScripts && <span className="tag">含脚本</span>}
+                              {cand.alreadyImported && <span className="tag">已存在</span>}
+                            </div>
+                            <div className="small muted">{cand.summary}</div>
+                          </div>
+                          <span className="small muted mono">{cand.fileCount} 文件</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                  {p.candidates.some((c: any) => selectedSkillSubdirs.includes(c.subdir) && c.hasScripts) && (
+                    <div className="flash warn">
+                      <ProtoIcon name="alert" />
+                      <div className="t">
+                        <b>包含可执行脚本</b>
+                        <span>所选 Skill 目录中含有 scripts/* 脚本文件，请确认仓库来源可信后再导入。</span>
+                      </div>
+                    </div>
+                  )}
+                  {p.candidates.some((c: any) => selectedSkillSubdirs.includes(c.subdir) && c.alreadyImported) && (
+                    <label className="od-row small" style={{ '--od-gap': '8px', cursor: 'pointer' } as CSSProperties}>
+                      <input
+                        type="checkbox"
+                        checked={overwriteSkill}
+                        onChange={(e) => setOverwriteSkill(e.target.checked)}
+                      />
+                      <span>覆盖已存在的同名 Skill</span>
+                    </label>
+                  )}
+                </div>
+              ) : (
+                <>
+                  <pre className="code">{JSON.stringify(p, null, 2)}</pre>
+                  {p.kind === 'skill' && p.hasScripts && (
+                    <div className="flash warn">
+                      <ProtoIcon name="alert" />
+                      <div className="t">
+                        <b>Skill 目录包含可执行脚本</b>
+                        <span>检测到 {(p.scriptPaths as string[] | undefined)?.join(', ')}，导入后受整包 SHA-256 指纹锁保护。</span>
+                      </div>
+                    </div>
+                  )}
+                  {p.kind === 'skill' && p.alreadyImported && (
+                    <label className="od-row small" style={{ '--od-gap': '8px', cursor: 'pointer' } as CSSProperties}>
+                      <input
+                        type="checkbox"
+                        checked={overwriteSkill}
+                        onChange={(e) => setOverwriteSkill(e.target.checked)}
+                      />
+                      <span>覆盖已存在的同名 Skill（当前版本 v{p.existingVersion || '?'}）</span>
+                    </label>
+                  )}
+                </>
+              )}
 
               {(Array.isArray(p.vaultRefs) && p.vaultRefs.length > 0) && (
                 <div className="od-stack" style={{ '--od-gap': '6px' } as CSSProperties}>
@@ -421,22 +543,36 @@ export function ImportAssistant({
                 <button
                   type="button"
                   className="btn pri"
-                  disabled={busy}
+                  disabled={busy || (p.kind === 'skill-collection' && selectedSkillSubdirs.length === 0)}
                   onClick={async () => {
                     setBusy(true);
                     setError('');
                     try {
-                      onState(
-                        await api.confirmImport(preview.confirmationId, {
-                          trustedCommand,
-                          allowCustomCommand,
-                          selectedOptionalEnvKeys: selectedOptionalKeys,
-                        })
-                      );
+                      if (p.kind === 'skill-collection') {
+                        const res = await api.importRemoteSkills({
+                          repoUrl: p.repoUrl || repoUrl,
+                          ref: p.ref,
+                          subdirs: selectedSkillSubdirs,
+                          allowPrivateNetwork,
+                          overwrite: overwriteSkill,
+                        });
+                        onState(res.data);
+                      } else {
+                        onState(
+                          await api.confirmImport(preview.confirmationId, {
+                            trustedCommand,
+                            allowCustomCommand,
+                            selectedOptionalEnvKeys: selectedOptionalKeys,
+                            overwrite: overwriteSkill,
+                          })
+                        );
+                      }
                       setPreview(undefined);
                       setTrustedCommand(false);
                       setAllowCustomCommand(false);
                       setSelectedOptionalKeys([]);
+                      setSelectedSkillSubdirs([]);
+                      setOverwriteSkill(false);
                       setMaterial('');
                       setRepoUrl('');
                     } catch (e) {
@@ -446,7 +582,13 @@ export function ImportAssistant({
                     }
                   }}
                 >
-                  <span>{busy ? '导入中…' : '确认导入到网关'}</span>
+                  <span>
+                    {busy
+                      ? '导入中…'
+                      : p.kind === 'skill-collection'
+                        ? `导入所选 Skill (${selectedSkillSubdirs.length})`
+                        : '确认导入到网关'}
+                  </span>
                 </button>
               </div>
             </div>

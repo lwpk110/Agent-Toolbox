@@ -38,6 +38,7 @@ import type {
   McpResource,
   McpResourceTemplate,
   McpServer,
+  McpServerSourceType,
   MiddlewareId,
   MiddlewareRule,
   SecretResponseMode,
@@ -46,6 +47,8 @@ import type {
   SkillAttachedTool,
   SkillFileCategory,
   SkillFileEntry,
+  SkillHostSource,
+  SkillRemoteSource,
   SkillSourceType,
   SkillTokenBreakdown,
   SyncDiffLine,
@@ -1539,6 +1542,10 @@ export class GatewayStore {
     for (const host of this.hosts) if (!host.origin) { host.origin = demoHostIds.has(host.id) ? 'demo' : 'real'; changed = true; }
     for (const server of this.servers) {
       if (!server.origin) { server.origin = server.id === 'fixture' ? 'fixture' : demoServerIds.has(server.id) ? 'demo' : 'real'; changed = true; }
+      if (!server.sourceType) {
+        server.sourceType = server.origin === 'demo' || server.origin === 'fixture' ? 'builtin' : 'manual';
+        changed = true;
+      }
       for (const tool of server.tools) if (!tool.origin) { tool.origin = server.origin; changed = true; }
     }
     for (const skill of this.skills) {
@@ -2180,6 +2187,9 @@ export class GatewayStore {
     trustedCommand?: boolean;
     allowCustomCommand?: boolean;
     approvedByUser?: boolean;
+    sourceType?: McpServerSourceType;
+    sourceLabel?: string;
+    sourceGroup?: string;
   }): { server?: McpServer; error?: string } {
     if (input.protocol === 'stdio') {
       const commandError = stdioCommandError(input.commandOrUrl, input.args || [], {
@@ -2276,6 +2286,9 @@ export class GatewayStore {
       fingerprint: fp,
       secretRef: secretRefNormalized,
       origin: 'real',
+      sourceType: input.sourceType || 'manual',
+      sourceLabel: input.sourceLabel?.trim() || undefined,
+      sourceGroup: input.sourceGroup?.trim() || undefined,
       tools: [
         {
           name: fullToolName,
@@ -2391,6 +2404,8 @@ export class GatewayStore {
         trustedCommand: approvedByUser && approvals.trustedCommand === true,
         allowCustomCommand: approvedByUser && approvals.allowCustomCommand === true,
         approvedByUser,
+        sourceType: 'json-import',
+        sourceLabel: 'mcp.json 导入',
         initialToolDesc: `通过 mcp.json 导入的 ${cleanId} 服务能力`,
       });
       if (created.server) {
@@ -2428,6 +2443,9 @@ export class GatewayStore {
       trustedCommand?: boolean;
       allowCustomCommand?: boolean;
       approvedByUser?: boolean;
+      sourceType?: McpServerSourceType;
+      sourceLabel?: string;
+      sourceGroup?: string;
     }
   ): { server?: McpServer; error?: string } {
     const server = this.servers.find((s) => s.id === serverId);
@@ -2502,6 +2520,15 @@ export class GatewayStore {
         if (checked.error) return { error: checked.error };
         server.secretRef = checked.ref;
       }
+    }
+    if (patch.sourceType) {
+      server.sourceType = patch.sourceType;
+    }
+    if (typeof patch.sourceLabel === 'string') {
+      server.sourceLabel = patch.sourceLabel.trim() || undefined;
+    }
+    if (typeof patch.sourceGroup === 'string') {
+      server.sourceGroup = patch.sourceGroup.trim() || undefined;
     }
 
     this.markDirty();
@@ -2771,6 +2798,58 @@ export class GatewayStore {
     return { skill };
   }
 
+  public updateSkillMeta(
+    skillId: string,
+    patch: {
+      version?: string;
+      summary?: string;
+      sourceType?: SkillSourceType;
+      sourcePath?: string;
+    }
+  ): { skill?: DualLayerSkill; error?: string } {
+    const skill = this.skills.find((s) => s.id === skillId);
+    if (!skill) return { error: '未找到指定 Skill。' };
+
+    if (typeof patch.version === 'string' && patch.version.trim()) {
+      skill.version = patch.version.trim().slice(0, 32);
+    }
+    if (typeof patch.summary === 'string' && patch.summary.trim()) {
+      skill.summary = patch.summary.trim().slice(0, 220);
+    }
+    if (patch.sourceType) {
+      skill.sourceType = patch.sourceType;
+    }
+    if (typeof patch.sourcePath === 'string') {
+      skill.sourcePath = patch.sourcePath.trim() || undefined;
+    }
+
+    const { estimatedTokens, tokenBreakdown } = computeSkillTokenMetrics(
+      skill.skillMarkdown,
+      skill.attachedTools,
+      skill.files
+    );
+    skill.estimatedTokens = estimatedTokens;
+    skill.tokenBreakdown = tokenBreakdown;
+    skill.fingerprint = computeSkillBundleFingerprint(
+      skill.id,
+      skill.version,
+      skill.files,
+      skill.attachedTools
+    );
+    this.markDirty();
+    this.emitEvent('skill.updated', { skillId, fingerprint: skill.fingerprint });
+    return { skill };
+  }
+
+  public deleteSkill(skillId: string): { ok: boolean; error?: string } {
+    const idx = this.skills.findIndex((s) => s.id === skillId);
+    if (idx < 0) return { ok: false, error: '未找到指定 Skill。' };
+    this.skills.splice(idx, 1);
+    this.markDirty();
+    this.emitEvent('skill.deleted', { skillId });
+    return { ok: true };
+  }
+
   public createSkill(input: {
     id: string;
     version?: string;
@@ -2780,13 +2859,18 @@ export class GatewayStore {
     files?: Array<{ path: string; content: string }>;
     sourceType?: SkillSourceType;
     sourcePath?: string;
-  }): { skill?: DualLayerSkill; error?: string } {
+    remoteSource?: SkillRemoteSource;
+    hostSource?: SkillHostSource;
+    lastSyncedAt?: string;
+    overwrite?: boolean;
+  }): { skill?: DualLayerSkill; error?: string; overwritten?: boolean } {
     const id = input.id.trim().toLowerCase();
     if (!/^[a-z0-9-]+$/.test(id)) {
       return { error: 'Skill ID 仅允许小写字母、数字与连字符（如 k8s-pod-debugger）。' };
     }
-    if (this.skills.some((s) => s.id === id)) {
-      return { error: `Skill「${id}」已存在，请更换名称。` };
+    const existing = this.skills.find((s) => s.id === id);
+    if (existing && !input.overwrite) {
+      return { error: `Skill「${id}」已存在，请更换名称或勾选覆盖更新。` };
     }
 
     const fileMap = new Map<string, SkillFileEntry>();
@@ -2865,6 +2949,41 @@ export class GatewayStore {
       files
     );
     const fingerprint = computeSkillBundleFingerprint(id, resolvedVersion, files, attachedTools);
+    const resolvedSourceType = input.sourceType || (input.files && input.files.length > 1 ? 'folder-upload' : 'manual');
+
+    if (existing) {
+      if (existing.mounted) {
+        const names = attachedTools.map((tool) => tool.name);
+        if (
+          new Set(names).size !== names.length ||
+          names.some(
+            (name) =>
+              /^toolbox__/i.test(name) ||
+              this.servers.some((server) => server.enabled && server.tools.some((tool) => tool.name === name)) ||
+              this.skills.some((other) => other !== existing && other.mounted && other.attachedTools.some((tool) => tool.name === name))
+          )
+        ) {
+          return { error: `Skill「${id}」覆盖后附带工具名与已挂载工具冲突。` };
+        }
+      }
+      existing.origin = 'real';
+      existing.version = resolvedVersion;
+      existing.summary = resolvedSummary;
+      existing.estimatedTokens = estimatedTokens;
+      existing.fingerprint = fingerprint;
+      existing.skillMarkdown = providedMd;
+      existing.attachedTools = attachedTools;
+      existing.files = files;
+      existing.sourceType = resolvedSourceType;
+      existing.sourcePath = input.sourcePath;
+      existing.remoteSource = input.remoteSource;
+      existing.hostSource = input.hostSource;
+      existing.lastSyncedAt = input.lastSyncedAt;
+      existing.tokenBreakdown = tokenBreakdown;
+      this.markDirty();
+      this.emitEvent('skill.updated', { skillId: id, fileCount: files.length, fingerprint, overwritten: true });
+      return { skill: existing, overwritten: true };
+    }
 
     const newSkill: DualLayerSkill = {
       origin: 'real',
@@ -2880,8 +2999,11 @@ export class GatewayStore {
       skillMarkdown: providedMd,
       attachedTools,
       files,
-      sourceType: input.sourceType || (input.files && input.files.length > 1 ? 'folder-upload' : 'manual'),
+      sourceType: resolvedSourceType,
       sourcePath: input.sourcePath,
+      remoteSource: input.remoteSource,
+      hostSource: input.hostSource,
+      lastSyncedAt: input.lastSyncedAt,
       tokenBreakdown,
     };
 
@@ -3311,6 +3433,22 @@ export class GatewayStore {
     this.markDirty();
     this.emitEvent('sync.config_updated', this.sync);
     return this.sync;
+  }
+
+  public getVaultToken(preferredKeys: string[]): string | undefined {
+    for (const rawKey of preferredKeys) {
+      const keyName = rawKey.trim().toUpperCase();
+      if (!keyName) continue;
+      const enc = this.encryptedSecrets.get(keyName);
+      if (!enc) continue;
+      try {
+        const plain = decryptSecret(enc, this.persistence.vaultKey).trim();
+        if (plain) return plain;
+      } catch {
+        // Ignore undecryptable vault secret
+      }
+    }
+    return undefined;
   }
 
   private githubSyncToken(): string {
