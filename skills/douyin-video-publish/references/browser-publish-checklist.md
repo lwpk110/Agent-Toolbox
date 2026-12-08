@@ -1,4 +1,6 @@
-# Orca Browser & Douyin Creator Center Checklist
+# Fallback: Orca Built-in Browser CLI & Douyin Creator Center Checklist
+
+> **Fallback Notice**: Use this Orca built-in browser CLI workflow **only** when `douyin-mcp-local` is not installed, unavailable, or running strictly in `--read-only` mode without local CLI write access. Whenever `douyin-mcp-local` is available, prefer the primary self-hosted Rust CDP publisher documented in [../SKILL.md](../SKILL.md).
 
 ## Key URLs
 - Upload page: `https://creator.douyin.com/creator-micro/content/upload`
@@ -10,15 +12,37 @@
 3. Reuse the same `browserPageId` with `--page <id>` across every command.
 4. Omit `--profile` unless a custom Orca browser profile is verified to exist; default profile persists cookies automatically across runs.
 
+## Fallback End-to-End Steps
+
+1. **Silent CLI Baseline (Optional)**: run `douyin-open-cli auth status`; if `logged_in: true`, run `douyin-open-cli video list --count 5` for baseline. Do **not** force CLI QR login before publishing.
+2. **Open Creator Center Upload Page**:
+   ```bash
+   $ORCA tab create --url "https://creator.douyin.com/creator-micro/content/upload" --focus --json
+   ```
+   Capture `browserPageId` and inspect with `tab show` + `snapshot --interactive`. If an old unpublished draft prompt (`继续编辑` / `放弃`) appears, click `放弃`.
+3. **Auto-Sniff Browser Login (if `"扫码登录"` is visible)**:
+   Capture `$ORCA screenshot --page <browserPageId>`, show it to the user, and run the serial login sniffer below (2.5s interval, 180s timeout).
+4. **Upload Video & Fill Copy**:
+   - Upload the local video file via `$ORCA upload --page <id> --element <upload_ref> --files "/abs/path/video.mp4" --json`.
+   - Fill title (`fill`), then `focus` + `type` caption and `#话题` tags into the contenteditable description box; close/select hashtag suggestions cleanly so pills register and do not obscure cover buttons.
+5. **Fix「发文助手」Checks**:
+   - If「横/竖双封面缺失」appears, click「选择封面」-> set horizontal cover (`设置横封面`) -> click「设置竖封面」-> click「完成」-> click「重新检测」until both「作品未见异常」and「封面检测通过」appear.
+6. **Mandatory Pre-Publish Preview & HITL Confirmation**:
+   - Take a preview screenshot (`$ORCA screenshot --page <id>`), show the user the video path, title, caption, hashtags, Publish Assistant check status, visibility, and screenshot.
+   - **Do NOT click「发布」in this manual browser fallback until the user explicitly confirms.**
+7. **Click Publish & Verify**:
+   - Re-snapshot if needed, click「发布」once, and verify redirect to `/creator-micro/content/manage` or success confirmation.
+   - Never auto-retry clicking「发布」if status is uncertain; inspect `/creator-micro/content/manage` first.
+
 ## Auto-Sniffing Login Completion
 
-### 1. Creator Center Browser Login Sniffer (Primary)
+### 1. Creator Center Browser Login Sniffer (Fallback)
 After opening `https://creator.douyin.com/creator-micro/content/upload`, if `"扫码登录"` is present, screenshot the QR code for the user and run a background serial sniffer (2.5s interval, 180s timeout):
 
 ```bash
 python3 -c "
-import subprocess, time, sys
-ORCA = '/home/luwei/.config/orca/linux-orca-cli-shim/orca'
+import os, subprocess, time, sys
+ORCA = os.environ.get('ORCA_CLI_COMMAND') or 'orca-ide'
 PAGE = '<browserPageId>'
 deadline = time.time() + 180
 while time.time() < deadline:
@@ -34,7 +58,7 @@ sys.exit(1)
 "
 ```
 
-When `CREATOR_CENTER_LOGGED_IN` fires, proceed immediately to Step 4 without waiting for another user reply.
+When `CREATOR_CENTER_LOGGED_IN` fires, proceed immediately to video upload without waiting for another user reply.
 
 ### 2. Optional CLI Login Serial Polling (`douyin-open-cli`)
 Only when the user explicitly requests CLI login/readback and `auth login --begin` returns `status: "pending"`:
@@ -77,7 +101,7 @@ $ORCA focus --page <id> --element @e14 --json
 $ORCA type --page <id> --input "正文文案 #AI视频 #创作" --json
 $ORCA keypress --page <id> --key Escape --json
 
-# Click publish button (only after explicit user confirmation)
+# Click publish button (only after explicit user confirmation in fallback mode)
 $ORCA click --page <id> --element @e30 --json
 ```
 
