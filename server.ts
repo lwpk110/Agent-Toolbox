@@ -2399,7 +2399,7 @@ app.post('/api/v1/sync/pull', async (_req, res) => {
     sendErr(res, 502, 'GITHUB_SYNC_FAILED', result.error || 'GitHub pull failed.');
     return;
   }
-  sendOk(res, gatewayStore.getSnapshot(), { message: result.status });
+  sendOk(res, gatewayStore.getSnapshot(), { message: result.status, summary: result.summary });
 });
 
 app.post('/api/v1/sync/push', async (req, res) => {

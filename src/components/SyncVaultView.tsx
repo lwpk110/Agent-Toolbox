@@ -166,7 +166,7 @@ export function SyncVaultView({
               <h2>这次要同步的内容</h2>
               <span className="hint">
                 {state.sync.pushed
-                  ? `已与远端同步 (@${state.sync.commitHash})`
+                  ? `已与远端同步 (@${state.sync.commitHash ? state.sync.commitHash.slice(0, 7) : '最新'})`
                   : `${changedLinesCount} 行配置变更`}
               </span>
             </div>
@@ -174,8 +174,8 @@ export function SyncVaultView({
               <div className="od-stack" style={{ '--od-gap': '12px' } as CSSProperties}>
                 <p className="muted small">
                   {state.sync.pushed
-                    ? `最近提交：${state.sync.lastCommitMessage || '已同步'}（@${state.sync.commitHash}）。`
-                    : `本地比 GitHub 多 ${state.sync.ahead} 处改动（基准 @${state.sync.commitHash || '初始'}）。`}
+                    ? `最近提交：${state.sync.lastCommitMessage || '已同步'}（@${state.sync.commitHash ? state.sync.commitHash.slice(0, 7) : '最新'}）。`
+                    : `本地比 GitHub 多 ${state.sync.ahead} 处改动（基准 @${state.sync.commitHash ? state.sync.commitHash.slice(0, 7) : '初始'}）。`}
                 </p>
                 <ProtoSeg
                   label="选择文件"

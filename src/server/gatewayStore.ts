@@ -53,6 +53,7 @@ import type {
   SkillTokenBreakdown,
   SyncDiffLine,
   SyncPreflightResult,
+  SyncPullSummary,
   SyncStatus,
   TransportProtocol,
   VisibilitySettings,
@@ -87,6 +88,7 @@ interface EncryptedSecret {
 export interface GitHubSyncRemote {
   putFile(input: { repo: string; branch: string; path: string; content: string; message: string; token: string }): Promise<string>;
   getFile(input: { repo: string; branch: string; path: string; token: string }): Promise<string>;
+  getBranchHead?(input: { repo: string; branch: string; token: string }): Promise<string | undefined>;
 }
 
 class GitHubContentsRemote implements GitHubSyncRemote {
@@ -147,6 +149,14 @@ class GitHubContentsRemote implements GitHubSyncRemote {
     const result = await this.request(input, 'GET');
     if (!result) throw new Error(`GitHub sync file not found: ${input.path}`);
     return Buffer.from(result.content.replace(/\n/g, ''), 'base64').toString('utf8');
+  }
+
+  async getBranchHead(input: { repo: string; branch: string; token: string }): Promise<string | undefined> {
+    const refUrl = `${this.baseUrl}/repos/${input.repo}/git/ref/heads/${encodeURIComponent(input.branch)}`;
+    const response = await this.fetch(refUrl, { headers: this.headers(input.token) });
+    if (!response.ok) return undefined;
+    const { parsed } = await this.readJsonSafe<{ object?: { sha?: string } }>(response);
+    return typeof parsed?.object?.sha === 'string' && parsed.object.sha.trim() ? parsed.object.sha.trim() : undefined;
   }
 
   private headers(token: string): Record<string, string> {
@@ -550,6 +560,91 @@ const REDACTION_PATTERNS: RegExp[] = [
   /(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis):\/\/[^\s"'`]+/gi,
   /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----[\s\S]+?-----END .*?PRIVATE KEY-----/g,
 ];
+
+const SENSITIVE_SYNC_KEY_PATTERN = /(TOKEN|KEY|SECRET|PASSWORD|DSN|AUTHORIZATION|COOKIE|CREDENTIAL)/i;
+const FORBIDDEN_RECORD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const VALID_HOST_SCOPES = new Set<HostScope>(['full', 'audit', 'min']);
+const VALID_PROTOCOLS = new Set<TransportProtocol>(['stdio', 'sse', 'http']);
+
+interface SyncManifestServerEntry {
+  id: string;
+  name?: string;
+  protocol: TransportProtocol;
+  commandOrUrl?: string;
+  cwd?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  headers?: Record<string, string>;
+  secretRef?: string;
+  allowPrivateNetwork?: boolean;
+  connectOnStart?: boolean;
+  enabled?: boolean;
+  sourceType?: McpServerSourceType;
+  sourceLabel?: string;
+  sourceGroup?: string;
+  pinnedTools?: string[];
+}
+
+interface SyncManifestSkillEntry {
+  id: string;
+  version?: string;
+  summary?: string;
+  mounted?: boolean;
+  mountedBy?: string;
+  sourceType?: SkillSourceType;
+  sourcePath?: string;
+  remoteSource?: SkillRemoteSource;
+}
+
+interface SyncManifestDocument {
+  schemaVersion?: string;
+  gateway?: {
+    exposureStrategy?: string;
+    secretRefs?: string[];
+  };
+  hosts?: Record<string, { scope?: HostScope; name?: string; custom?: boolean }>;
+  mountedSkills?: string[];
+  skills?: SyncManifestSkillEntry[];
+  servers?: SyncManifestServerEntry[];
+}
+
+interface SyncLockfileDocument {
+  schemaVersion?: string;
+  tools?: Record<string, string>;
+  skills?: Record<string, { bundleHash?: string; fileCount?: number }>;
+}
+
+function sanitizeSyncRecord(record?: Record<string, unknown>): Record<string, string> | undefined {
+  if (!record || typeof record !== 'object' || Array.isArray(record)) return undefined;
+  const clean: Record<string, string> = {};
+  for (const key of Object.keys(record).sort()) {
+    if (!key || FORBIDDEN_RECORD_KEYS.has(key)) continue;
+    const raw = record[key];
+    if (raw === undefined || raw === null) continue;
+    clean[key] = String(raw);
+  }
+  return Object.keys(clean).length > 0 ? clean : undefined;
+}
+
+function isPlaintextSensitiveValue(key: string, value: string): boolean {
+  if (!SENSITIVE_SYNC_KEY_PATTERN.test(key)) return false;
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  if (/vault:\/\/[A-Z0-9_]+/.test(trimmed)) return false;
+  const stripped = trimmed.replace(/^(?:Bearer|Basic|Token)\s+/i, '').trim();
+  return stripped.length >= 8;
+}
+
+function extractVaultKeysFromValues(values: Array<string | undefined>): string[] {
+  const keys: string[] = [];
+  for (const value of values) {
+    if (typeof value !== 'string') continue;
+    for (const [, key] of value.matchAll(/vault:\/\/([A-Z0-9_]+)/g)) {
+      keys.push(key);
+    }
+  }
+  return keys;
+}
 
 export const SANDBOX_SCENARIOS = [
   {
@@ -1840,18 +1935,53 @@ export class GatewayStore {
     const quarantined = servers.filter((server) => server.state === 'quarantined');
 
     const manifestObj = {
-      schemaVersion: '1.0',
+      schemaVersion: '1.1',
       gateway: {
         exposureStrategy: 'hybrid-lazy',
         secretRefs: vault.map((v) => `vault://${v.key}`),
       },
-      hosts: Object.fromEntries(hosts.map((h) => [h.id, { scope: h.scope }])),
+      hosts: Object.fromEntries(
+        hosts.map((h) => [
+          h.id,
+          {
+            scope: h.scope,
+            ...(h.custom ? { name: h.name, custom: true } : {}),
+          },
+        ])
+      ),
       mountedSkills: skills.filter((s) => s.mounted).map((s) => s.id),
-      servers: servers.map((s) => ({
+      skills: skills.map((s) => ({
         id: s.id,
-        protocol: s.protocol,
-        pinnedTools: s.tools.filter((t) => t.mode === 'pinned').map((t) => t.name),
+        version: s.version,
+        summary: s.summary,
+        mounted: s.mounted,
+        ...(s.mountedBy ? { mountedBy: s.mountedBy } : {}),
+        sourceType: s.sourceType,
+        ...(s.sourcePath ? { sourcePath: s.sourcePath } : {}),
+        ...(s.remoteSource ? { remoteSource: s.remoteSource } : {}),
       })),
+      servers: servers.map((s) => {
+        const safeEnv = sanitizeSyncRecord(s.env);
+        const safeHeaders = sanitizeSyncRecord(s.headers);
+        return {
+          id: s.id,
+          name: s.name,
+          protocol: s.protocol,
+          commandOrUrl: s.commandOrUrl,
+          ...(s.args?.length ? { args: s.args } : {}),
+          ...(s.cwd ? { cwd: s.cwd } : {}),
+          ...(safeEnv ? { env: safeEnv } : {}),
+          ...(safeHeaders ? { headers: safeHeaders } : {}),
+          ...(s.secretRef ? { secretRef: s.secretRef } : {}),
+          ...(s.allowPrivateNetwork ? { allowPrivateNetwork: true } : {}),
+          connectOnStart: s.connectOnStart ?? true,
+          enabled: s.enabled,
+          ...(s.sourceType ? { sourceType: s.sourceType } : {}),
+          ...(s.sourceLabel ? { sourceLabel: s.sourceLabel } : {}),
+          ...(s.sourceGroup ? { sourceGroup: s.sourceGroup } : {}),
+          pinnedTools: s.tools.filter((t) => t.mode === 'pinned').map((t) => t.name),
+        };
+      }),
     };
 
     const lockfileObj = {
@@ -1873,10 +2003,7 @@ export class GatewayStore {
     const manifestJson = JSON.stringify(manifestObj, null, 2);
     const lockfileJson = JSON.stringify(lockfileObj, null, 2);
 
-    const hasPlaintextLeak = REDACTION_PATTERNS.some((re) => {
-      re.lastIndex = 0;
-      return re.test(manifestJson);
-    });
+    const hasPlaintextLeak = this.hasPlaintextCredentials([manifestJson, lockfileJson], servers);
 
     const checks = [
       {
@@ -3611,27 +3738,398 @@ export class GatewayStore {
     }
   }
 
-  public async pullFromGitHub(): Promise<{ ok: boolean; status: string; error?: string; sync: SyncStatus }> {
+  private hasPlaintextCredentials(
+    rawTexts: string[],
+    servers?: Array<{ env?: Record<string, string>; headers?: Record<string, string> }>
+  ): boolean {
+    for (const pattern of REDACTION_PATTERNS) {
+      pattern.lastIndex = 0;
+      if (rawTexts.some((text) => {
+        pattern.lastIndex = 0;
+        return pattern.test(text);
+      })) {
+        return true;
+      }
+    }
+    for (const encrypted of this.encryptedSecrets.values()) {
+      try {
+        const secret = decryptSecret(encrypted, this.persistence.vaultKey);
+        if (secret.length >= 8 && rawTexts.some((text) => text.includes(secret))) {
+          return true;
+        }
+      } catch {
+        // Ignore undecryptable vault entry
+      }
+    }
+    if (servers) {
+      for (const server of servers) {
+        if (server.env) {
+          for (const [key, val] of Object.entries(server.env)) {
+            if (isPlaintextSensitiveValue(key, String(val ?? ''))) return true;
+          }
+        }
+        if (server.headers) {
+          for (const [key, val] of Object.entries(server.headers)) {
+            if (isPlaintextSensitiveValue(key, String(val ?? ''))) return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  public async pullFromGitHub(): Promise<{ ok: boolean; status: string; error?: string; sync: SyncStatus; summary?: SyncPullSummary }> {
     try {
       const token = this.githubSyncToken();
       if (this.sync.branch === 'main') throw new Error('GitHub sync cannot target main.');
       const manifest = await this.githubSyncRemote.getFile({ repo: this.sync.repo, branch: this.sync.branch, path: 'sync/toolbox.manifest.json', token });
       const lock = await this.githubSyncRemote.getFile({ repo: this.sync.repo, branch: this.sync.branch, path: 'sync/toolbox.lock.json', token });
-      const parsedManifest: unknown = JSON.parse(manifest);
-      const parsedLock: unknown = JSON.parse(lock);
-      if (!parsedManifest || typeof parsedManifest !== 'object' || !parsedLock || typeof parsedLock !== 'object') throw new Error('GitHub sync files must contain JSON objects.');
-      const knownSecrets = [...this.encryptedSecrets.values()].map(secret => decryptSecret(secret, this.persistence.vaultKey));
-      if ([...REDACTION_PATTERNS].some(pattern => { pattern.lastIndex = 0; return pattern.test(manifest) || pattern.test(lock); }) || knownSecrets.some(secret => secret.length >= 8 && (manifest.includes(secret) || lock.includes(secret)))) {
+      const parsedManifestRaw: unknown = JSON.parse(manifest);
+      const parsedLockRaw: unknown = JSON.parse(lock);
+      if (
+        !parsedManifestRaw || typeof parsedManifestRaw !== 'object' || Array.isArray(parsedManifestRaw) ||
+        !parsedLockRaw || typeof parsedLockRaw !== 'object' || Array.isArray(parsedLockRaw)
+      ) {
+        throw new Error('GitHub sync files must contain JSON objects.');
+      }
+      const parsedManifest = parsedManifestRaw as SyncManifestDocument;
+      const parsedLock = parsedLockRaw as SyncLockfileDocument;
+      const remoteServers = Array.isArray(parsedManifest.servers) ? parsedManifest.servers : [];
+      if (this.hasPlaintextCredentials([manifest, lock], remoteServers)) {
         throw new Error('GitHub sync content contains plaintext credentials.');
       }
+
+      const remoteCommitHash = await this.githubSyncRemote.getBranchHead?.({
+        repo: this.sync.repo,
+        branch: this.sync.branch,
+        token,
+      });
+
+      const summary: SyncPullSummary = {
+        serversCreated: 0,
+        serversUpdated: 0,
+        serversSkipped: 0,
+        hostsUpdated: 0,
+        skillsMounted: 0,
+        skillsUnmounted: 0,
+        missingSkills: [],
+        vaultRefsAdded: 0,
+        vaultRefsPreserved: 0,
+        lockedToolsApplied: 0,
+        lockedSkillsApplied: 0,
+        commitHash: remoteCommitHash || this.sync.commitHash,
+      };
+
+      const ensureRefWithStats = (rawKey: string, serviceName: string) => {
+        const cleanKey = rawKey.trim().replace(/^vault:\/\//, '').toUpperCase();
+        if (!/^[A-Z0-9_]+$/.test(cleanKey)) return undefined;
+        const existed = this.vaultEntries.find((v) => v.key === cleanKey);
+        const checked = this.ensureVaultRef(cleanKey, serviceName);
+        if (!checked.ref) return undefined;
+        if (!existed) {
+          summary.vaultRefsAdded += 1;
+        } else if (existed.configured) {
+          summary.vaultRefsPreserved += 1;
+        }
+        return checked.ref;
+      };
+
+      // 1. Reconcile gateway.secretRefs -> local Vault placeholders (never overwrite existing values)
+      if (Array.isArray(parsedManifest.gateway?.secretRefs)) {
+        const seenGatewayRefs = new Set<string>();
+        for (const rawRef of parsedManifest.gateway.secretRefs) {
+          if (typeof rawRef !== 'string') continue;
+          const cleanKey = rawRef.trim().replace(/^vault:\/\//, '').toUpperCase();
+          if (!cleanKey || seenGatewayRefs.has(cleanKey)) continue;
+          seenGatewayRefs.add(cleanKey);
+          const syncKey = (this.sync.secretRef || 'vault://GITHUB_SYNC_PAT').replace(/^vault:\/\//, '').toUpperCase();
+          ensureRefWithStats(cleanKey, cleanKey === syncKey ? 'GitHub 同步' : '未绑定');
+        }
+      }
+
+      // Parse remote lockfile tool fingerprints
+      const remoteToolLocks = new Map<string, string>();
+      if (parsedLock.tools && typeof parsedLock.tools === 'object' && !Array.isArray(parsedLock.tools)) {
+        for (const [toolName, rawHash] of Object.entries(parsedLock.tools)) {
+          if (!toolName || FORBIDDEN_RECORD_KEYS.has(toolName) || typeof rawHash !== 'string') continue;
+          const cleanHash = rawHash.replace(/^sha256:/i, '').trim();
+          if (cleanHash) remoteToolLocks.set(toolName, cleanHash);
+        }
+      }
+
+      // 2. Reconcile servers (merge existing, create missing if full config present, backward compatible with slim manifests)
+      for (const entry of remoteServers) {
+        if (!entry || typeof entry !== 'object' || typeof entry.id !== 'string') continue;
+        const id = entry.id.trim().toLowerCase();
+        if (!/^[a-z0-9-]+$/.test(id) || this.servicePrefix(id).toLowerCase() === 'toolbox__') {
+          summary.serversSkipped += 1;
+          continue;
+        }
+        const protocol = VALID_PROTOCOLS.has(entry.protocol) ? entry.protocol : undefined;
+        const pinnedSet = Array.isArray(entry.pinnedTools)
+          ? new Set(entry.pinnedTools.filter((t): t is string => typeof t === 'string'))
+          : undefined;
+        const prefix = this.servicePrefix(id);
+        const safeEnv = sanitizeSyncRecord(entry.env);
+        const safeHeaders = sanitizeSyncRecord(entry.headers);
+        const safeArgs = Array.isArray(entry.args) ? entry.args.map((a) => String(a)).filter(Boolean) : undefined;
+        const serverDisplayName = (typeof entry.name === 'string' && entry.name.trim()) ? entry.name.trim() : id;
+
+        // Ensure all vault:// refs referenced by this server exist in local Vault
+        const referencedKeys = extractVaultKeysFromValues([
+          entry.secretRef,
+          ...(safeArgs || []),
+          ...Object.values(safeEnv || {}),
+          ...Object.values(safeHeaders || {}),
+        ]);
+        for (const key of referencedKeys) {
+          ensureRefWithStats(key, serverDisplayName);
+        }
+
+        const existing = this.servers.find((s) => s.id === id);
+        if (existing) {
+          if (existing.origin === 'demo') existing.origin = 'real';
+          if (typeof entry.name === 'string' && entry.name.trim()) existing.name = entry.name.trim();
+          if (protocol) existing.protocol = protocol;
+          if (typeof entry.commandOrUrl === 'string' && entry.commandOrUrl.trim()) {
+            const nextTarget = entry.commandOrUrl.trim();
+            if ((protocol || existing.protocol) !== 'stdio') {
+              try {
+                checkOutboundUrl(nextTarget, { allowPrivateNetwork: entry.allowPrivateNetwork ?? existing.allowPrivateNetwork });
+                existing.commandOrUrl = nextTarget;
+              } catch {
+                // Keep existing commandOrUrl if remote URL is rejected
+              }
+            } else {
+              existing.commandOrUrl = nextTarget;
+            }
+          }
+          if (safeArgs !== undefined) existing.args = safeArgs.length > 0 ? safeArgs : undefined;
+          if (typeof entry.cwd === 'string') existing.cwd = entry.cwd.trim() || undefined;
+          if (entry.env !== undefined) existing.env = safeEnv;
+          if (entry.headers !== undefined) existing.headers = safeHeaders;
+          if (typeof entry.secretRef === 'string' && entry.secretRef.trim()) {
+            const normalizedRef = this.ensureVaultRef(entry.secretRef, existing.name).ref;
+            if (normalizedRef) existing.secretRef = normalizedRef;
+          }
+          if (typeof entry.allowPrivateNetwork === 'boolean') existing.allowPrivateNetwork = entry.allowPrivateNetwork;
+          if (typeof entry.connectOnStart === 'boolean') existing.connectOnStart = entry.connectOnStart;
+          if (typeof entry.enabled === 'boolean') existing.enabled = entry.enabled;
+          if (entry.sourceType) existing.sourceType = entry.sourceType;
+          if (typeof entry.sourceLabel === 'string') existing.sourceLabel = entry.sourceLabel.trim() || undefined;
+          if (typeof entry.sourceGroup === 'string') existing.sourceGroup = entry.sourceGroup.trim() || undefined;
+
+          if (pinnedSet) {
+            for (const tool of existing.tools) {
+              tool.mode = pinnedSet.has(tool.name) ? 'pinned' : 'lazy';
+            }
+          }
+          // Apply remote lock fingerprints to existing tools
+          const serverLockMap: Record<string, string> = {};
+          for (const tool of existing.tools) {
+            const lockedHash = remoteToolLocks.get(tool.name);
+            if (lockedHash) {
+              tool.lockedFingerprint = lockedHash;
+              if (!tool.fingerprint) tool.fingerprint = lockedHash;
+              const remoteName = tool.remoteName || (tool.name.startsWith(prefix) ? tool.name.slice(prefix.length) : tool.name);
+              serverLockMap[remoteName] = lockedHash;
+              summary.lockedToolsApplied += 1;
+            }
+          }
+          // Also include any lockfile tools matching this server's prefix
+          for (const [toolName, lockedHash] of remoteToolLocks.entries()) {
+            if (!toolName.startsWith(prefix)) continue;
+            const remoteName = toolName.slice(prefix.length);
+            if (remoteName && !serverLockMap[remoteName]) {
+              serverLockMap[remoteName] = lockedHash;
+              summary.lockedToolsApplied += 1;
+            }
+          }
+          if (Object.keys(serverLockMap).length > 0) {
+            this.toolboxLock.applySyncedTools(existing.id, serverLockMap);
+          }
+          summary.serversUpdated += 1;
+        } else {
+          // Missing locally: create only if manifest provides full connection config (backward compatible with legacy slim manifest)
+          const commandOrUrl = typeof entry.commandOrUrl === 'string' ? entry.commandOrUrl.trim() : '';
+          if (!commandOrUrl || !protocol) {
+            summary.serversSkipped += 1;
+            continue;
+          }
+          if (protocol !== 'stdio') {
+            try {
+              checkOutboundUrl(commandOrUrl, { allowPrivateNetwork: entry.allowPrivateNetwork === true });
+            } catch {
+              summary.serversSkipped += 1;
+              continue;
+            }
+          }
+
+          const toolNames = new Set<string>();
+          if (pinnedSet) {
+            for (const name of pinnedSet) toolNames.add(name);
+          }
+          for (const toolName of remoteToolLocks.keys()) {
+            if (toolName.startsWith(prefix)) toolNames.add(toolName);
+          }
+
+          const serverLockMap: Record<string, string> = {};
+          const syncedTools: McpServer['tools'] = [...toolNames].sort().map((toolName) => {
+            const remoteName = toolName.startsWith(prefix) ? toolName.slice(prefix.length) : toolName;
+            const lockedHash = remoteToolLocks.get(toolName) || '';
+            if (lockedHash) {
+              serverLockMap[remoteName] = lockedHash;
+              summary.lockedToolsApplied += 1;
+            }
+            return {
+              origin: 'real',
+              name: toolName,
+              serverId: id,
+              remoteName,
+              description: `已从 GitHub 同步恢复的 ${serverDisplayName} 工具`,
+              estimatedTokens: 120,
+              mode: pinnedSet?.has(toolName) ? 'pinned' : 'lazy',
+              hitl: false,
+              fingerprint: lockedHash,
+              lockedFingerprint: lockedHash,
+              readOnly: false,
+              annotations: { readOnlyHint: false, destructiveHint: false },
+            };
+          });
+
+          const normalizedSecretRef = typeof entry.secretRef === 'string' && entry.secretRef.trim()
+            ? this.ensureVaultRef(entry.secretRef, serverDisplayName).ref
+            : undefined;
+
+          const newServer: McpServer = {
+            id,
+            name: serverDisplayName,
+            protocol,
+            commandOrUrl,
+            cwd: typeof entry.cwd === 'string' && entry.cwd.trim() ? entry.cwd.trim() : undefined,
+            args: safeArgs && safeArgs.length > 0 ? safeArgs : undefined,
+            env: safeEnv,
+            headers: safeHeaders,
+            allowPrivateNetwork: entry.allowPrivateNetwork === true,
+            connectOnStart: entry.connectOnStart ?? true,
+            enabled: entry.enabled ?? true,
+            latencyMs: 0,
+            state: 'ok',
+            fingerprint: syncedTools[0]?.lockedFingerprint || computeCanonicalSha256({ id, protocol, commandOrUrl }),
+            secretRef: normalizedSecretRef,
+            origin: 'real',
+            sourceType: entry.sourceType || 'manual',
+            sourceLabel: typeof entry.sourceLabel === 'string' && entry.sourceLabel.trim() ? entry.sourceLabel.trim() : undefined,
+            sourceGroup: typeof entry.sourceGroup === 'string' && entry.sourceGroup.trim() ? entry.sourceGroup.trim() : undefined,
+            tools: syncedTools,
+            resources: [],
+            resourceTemplates: [],
+            prompts: [],
+          };
+
+          this.servers.push(newServer);
+          if (Object.keys(serverLockMap).length > 0) {
+            this.toolboxLock.applySyncedTools(newServer.id, serverLockMap);
+          }
+          summary.serversCreated += 1;
+        }
+      }
+
+      // 3. Reconcile hosts
+      if (parsedManifest.hosts && typeof parsedManifest.hosts === 'object' && !Array.isArray(parsedManifest.hosts)) {
+        for (const [hostId, hostCfg] of Object.entries(parsedManifest.hosts)) {
+          if (!hostId || FORBIDDEN_RECORD_KEYS.has(hostId) || !hostCfg || typeof hostCfg !== 'object') continue;
+          const scope = hostCfg.scope;
+          if (!scope || !VALID_HOST_SCOPES.has(scope)) continue;
+          const existingHost = this.hosts.find((h) => h.id === hostId);
+          if (existingHost) {
+            existingHost.scope = scope;
+            summary.hostsUpdated += 1;
+          } else if (hostCfg.custom && typeof hostCfg.name === 'string' && hostCfg.name.trim()) {
+            const added = this.addHost({ name: hostCfg.name.trim(), scope });
+            if (added.host) summary.hostsUpdated += 1;
+          }
+        }
+      }
+
+      // 4. Reconcile skills mount state & record missing local skills gracefully
+      const remoteSkillMeta = new Map<string, SyncManifestSkillEntry>();
+      if (Array.isArray(parsedManifest.skills)) {
+        for (const entry of parsedManifest.skills) {
+          if (entry && typeof entry === 'object' && typeof entry.id === 'string' && entry.id.trim()) {
+            remoteSkillMeta.set(entry.id.trim(), entry);
+          }
+        }
+      }
+      const hasMountedField = Array.isArray(parsedManifest.mountedSkills) || remoteSkillMeta.size > 0;
+      const mountedSkillIds = new Set<string>();
+      if (Array.isArray(parsedManifest.mountedSkills)) {
+        for (const skillId of parsedManifest.mountedSkills) {
+          if (typeof skillId === 'string' && skillId.trim()) mountedSkillIds.add(skillId.trim());
+        }
+      }
+      for (const [skillId, meta] of remoteSkillMeta.entries()) {
+        if (meta.mounted === true) mountedSkillIds.add(skillId);
+      }
+
+      if (hasMountedField) {
+        for (const skill of this.skills) {
+          if (!this.isOriginVisible(skill.origin) && !mountedSkillIds.has(skill.id)) continue;
+          if (mountedSkillIds.has(skill.id)) {
+            if (!skill.mounted) summary.skillsMounted += 1;
+            skill.mounted = true;
+            skill.mountedBy = remoteSkillMeta.get(skill.id)?.mountedBy || skill.mountedBy || 'GitHub Sync';
+          } else if (skill.mounted) {
+            skill.mounted = false;
+            skill.mountedBy = '';
+            summary.skillsUnmounted += 1;
+          }
+        }
+        const localSkillIds = new Set(this.skills.map((s) => s.id));
+        const referencedSkillIds = new Set<string>([...mountedSkillIds, ...remoteSkillMeta.keys()]);
+        for (const skillId of referencedSkillIds) {
+          if (!localSkillIds.has(skillId)) {
+            summary.missingSkills.push(skillId);
+          }
+        }
+      }
+
+      if (parsedLock.skills && typeof parsedLock.skills === 'object' && !Array.isArray(parsedLock.skills)) {
+        for (const [skillId, entry] of Object.entries(parsedLock.skills)) {
+          if (!skillId || FORBIDDEN_RECORD_KEYS.has(skillId) || !entry || typeof entry !== 'object') continue;
+          if (typeof entry.bundleHash === 'string' && entry.bundleHash.trim()) {
+            summary.lockedSkillsApplied += 1;
+          }
+        }
+      }
+
+      // 5. Update sync metadata & persist immediately
       this.lastSyncedManifestJson = JSON.stringify(parsedManifest, null, 2);
       this.syncedManifestJson = this.lastSyncedManifestJson;
       this.syncedLockfileJson = JSON.stringify(parsedLock, null, 2);
+      if (remoteCommitHash) {
+        this.sync.commitHash = remoteCommitHash;
+      }
       this.sync.pushed = true;
       this.sync.ahead = 0;
       this.sync.lastSyncedAt = new Date().toISOString();
-      this.emitEvent('sync.pulled', this.sync);
-      return { ok: true, status: `已从 GitHub ${this.sync.branch} 分支拉取同步清单与锁文件。`, sync: this.sync };
+      this.emitEvent('sync.pulled', { sync: this.sync, summary });
+      this.persistence.flushSync();
+
+      const parts: string[] = [];
+      if (summary.serversCreated > 0) parts.push(`新增 ${summary.serversCreated} 个服务`);
+      if (summary.serversUpdated > 0) parts.push(`更新 ${summary.serversUpdated} 个服务`);
+      if (summary.hostsUpdated > 0) parts.push(`同步 ${summary.hostsUpdated} 个宿主`);
+      if (summary.skillsMounted > 0) parts.push(`挂载 ${summary.skillsMounted} 个 Skill`);
+      if (summary.vaultRefsAdded > 0) parts.push(`新增 ${summary.vaultRefsAdded} 个 Vault 占位项`);
+      const detail = parts.length > 0 ? `（${parts.join('、')}）` : '';
+      const missingNote = summary.missingSkills.length > 0 ? `；本地缺失 Skill：${summary.missingSkills.join('、')}（需按来源安装）` : '';
+      return {
+        ok: true,
+        status: `已从 GitHub ${this.sync.branch} 分支拉取并应用配置${detail}${missingNote}。`,
+        sync: this.sync,
+        summary,
+      };
     } catch (error) {
       return { ok: false, status: '', error: error instanceof Error ? error.message : 'GitHub pull failed.', sync: this.sync };
     }

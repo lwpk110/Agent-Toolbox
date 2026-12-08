@@ -447,6 +447,21 @@ export interface SyncPreflightResult {
   diffLines: SyncDiffLine[];
 }
 
+export interface SyncPullSummary {
+  serversCreated: number;
+  serversUpdated: number;
+  serversSkipped: number;
+  hostsUpdated: number;
+  skillsMounted: number;
+  skillsUnmounted: number;
+  missingSkills: string[];
+  vaultRefsAdded: number;
+  vaultRefsPreserved: number;
+  lockedToolsApplied: number;
+  lockedSkillsApplied: number;
+  commitHash: string;
+}
+
 export interface TrinitySearchResult {
   query: string;
   latencyMs: number;
