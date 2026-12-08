@@ -109,15 +109,12 @@ export class ToolboxLockFile {
     return this.lock.servers[serverId];
   }
 
-  writeServer(serverId: string, tools: FingerprintedTool[]): ServerLockEntry {
-    if (!this.valid) throw new Error(`Refusing to overwrite invalid lock file ${this.file}`);
-    const entry: ServerLockEntry = {
-      fingerprint: serverFingerprint(tools),
-      tools: sortRecord(Object.fromEntries(tools.map(tool => [tool.name, toolFingerprint(tool)]))),
-      lockedAt: new Date().toISOString(),
-    };
-    this.lock = { lockVersion: 1, servers: { ...this.lock.servers, [serverId]: entry } };
-    const serverEntries = Object.fromEntries(Object.entries(this.lock.servers).map(([id, server]) => [id, {
+  private isRepoBaselineFile(): boolean {
+    return path.resolve(this.file) === path.resolve('toolbox.lock.json');
+  }
+
+  private persistLock(next: ToolboxLock): void {
+    const serverEntries = Object.fromEntries(Object.entries(next.servers).map(([id, server]) => [id, {
       fingerprint: server.fingerprint,
       lockedAt: server.lockedAt,
       tools: sortRecord(server.tools),
@@ -137,6 +134,52 @@ export class ToolboxLockFile {
       throw error;
     }
     this.lock = normalized;
+  }
+
+  /**
+   * Apply synced tool fingerprints into the runtime lock state.
+   * Per ADR-011, never overwrites the repository root baseline toolbox.lock.json.
+   */
+  applySyncedTools(serverId: string, toolFingerprints: Record<string, string>): boolean {
+    if (!this.valid) return false;
+    const validTools: Record<string, string> = {};
+    for (const [name, rawHash] of Object.entries(toolFingerprints)) {
+      const clean = rawHash.replace(/^sha256:/i, '').trim().toLowerCase();
+      if (name && isHexHash(clean)) {
+        validTools[name] = clean;
+      }
+    }
+    if (Object.keys(validTools).length === 0) return false;
+    const existing = this.lock.servers[serverId];
+    const mergedTools = sortRecord({ ...(existing?.tools || {}), ...validTools });
+    const serverHash = sha256(
+      Object.keys(mergedTools).sort().map(name => `${name}:${mergedTools[name]}\n`).join('')
+    );
+    const entry: ServerLockEntry = {
+      fingerprint: serverHash,
+      tools: mergedTools,
+      lockedAt: new Date().toISOString(),
+    };
+    const next: ToolboxLock = {
+      lockVersion: 1,
+      servers: sortRecord({ ...this.lock.servers, [serverId]: entry }),
+    };
+    if (this.isRepoBaselineFile()) {
+      this.lock = next;
+    } else {
+      this.persistLock(next);
+    }
+    return true;
+  }
+
+  writeServer(serverId: string, tools: FingerprintedTool[]): ServerLockEntry {
+    if (!this.valid) throw new Error(`Refusing to overwrite invalid lock file ${this.file}`);
+    const entry: ServerLockEntry = {
+      fingerprint: serverFingerprint(tools),
+      tools: sortRecord(Object.fromEntries(tools.map(tool => [tool.name, toolFingerprint(tool)]))),
+      lockedAt: new Date().toISOString(),
+    };
+    this.persistLock({ lockVersion: 1, servers: { ...this.lock.servers, [serverId]: entry } });
     return entry;
   }
 }

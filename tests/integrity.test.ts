@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { canonicalJson, toolFingerprint } from '../src/server/integrity';
+import { canonicalJson, ToolboxLockFile, toolFingerprint } from '../src/server/integrity';
 
 const dirs: string[] = [];
 afterEach(() => { for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true }); });
@@ -69,4 +69,23 @@ test('real stdio fixture is locked on first trust and poison reconnect is quaran
   expect(result.corruptCall.error.code).toBe(-32001);
   expect(result.corruptTrust.conflict).toBe(true);
   expect(result.corruptLockAfterTrust).toBe('{broken lock');
+});
+
+test('ToolboxLockFile.applySyncedTools writes runtime lock file but never overwrites repo baseline toolbox.lock.json', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'integrity-sync-lock-'));
+  dirs.push(dir);
+  const runtimeLockPath = path.join(dir, 'runtime-toolbox.lock.json');
+  const runtimeLock = new ToolboxLockFile(runtimeLockPath);
+  const hashA = 'a'.repeat(64);
+  expect(runtimeLock.applySyncedTools('synced-svc', { ping: `sha256:${hashA}` })).toBe(true);
+  expect(runtimeLock.get('synced-svc')?.tools.ping).toBe(hashA);
+  const persisted = JSON.parse(fs.readFileSync(runtimeLockPath, 'utf8'));
+  expect(persisted.servers['synced-svc'].tools.ping).toBe(hashA);
+
+  const baselinePath = path.resolve('toolbox.lock.json');
+  const baselineBefore = fs.readFileSync(baselinePath, 'utf8');
+  const baselineLock = new ToolboxLockFile(baselinePath);
+  expect(baselineLock.applySyncedTools('synced-svc', { ping: `sha256:${hashA}` })).toBe(true);
+  expect(baselineLock.get('synced-svc')?.tools.ping).toBe(hashA);
+  expect(fs.readFileSync(baselinePath, 'utf8')).toBe(baselineBefore);
 });

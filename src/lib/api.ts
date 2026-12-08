@@ -11,6 +11,7 @@ import type {
   SkillHostOrigin,
   SkillSourceType,
   TransportProtocol,
+  SyncPullSummary,
   TrinitySearchResult,
   WorkspaceSkillCandidate,
 } from '../types/toolbox';
@@ -452,7 +453,7 @@ export const api = {
     }).then((r) => r.data),
 
   pullGitHub: () =>
-    requestJson<{ ok: true; message: string; data: GatewayStateSnapshot }>('/api/v1/sync/pull', {
+    requestJson<{ ok: true; message: string; summary?: SyncPullSummary; data: GatewayStateSnapshot }>('/api/v1/sync/pull', {
       method: 'POST',
     }),
 
