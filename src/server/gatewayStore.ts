@@ -721,16 +721,45 @@ function computeP95(latencies: number[]): number {
   return sorted[idx];
 }
 
+const DEFAULT_TOOLS_CACHE_TTL_MS = 300_000;
+const DEFAULT_TOOLS_REFRESH_COOLDOWN_MS = 30_000;
+const MAX_TOOLS_REFRESH_COOLDOWN_MS = 300_000;
+
+export interface RefreshMcpToolsOptions {
+  force?: boolean;
+  coldStartOnly?: boolean;
+}
+
+export interface SyncRealServerResult {
+  ok: boolean;
+  server?: McpServer;
+  discoveredCount?: number;
+  quarantined?: boolean;
+  error?: string;
+  cached?: boolean;
+  skippedReason?: 'ttl' | 'cooldown';
+}
+
+export interface ServerToolsCacheMeta {
+  lastSyncedAt?: number;
+  inFlightRefresh?: Promise<SyncRealServerResult>;
+  cooldownUntil?: number;
+  consecutiveFailures: number;
+  lastErrorAt?: number;
+  lastRefreshError?: string;
+}
+
 export class GatewayStore {
   public readonly events = new EventEmitter();
   private readonly persistence: GatewayPersistence;
   private readonly toolboxLock: ToolboxLockFile;
   private readonly githubSyncRemote: GitHubSyncRemote;
+  private readonly toolsCache = new Map<string, ServerToolsCacheMeta>();
   private readonly downstream = new DownstreamMcp(server => {
     if (server.state !== 'quarantined') server.state = 'offline';
     this.emitEvent('server.disconnected', { serverId: server.id });
   }, server => {
-    void this.refreshMcpTools(server.id).catch(error => console.error(`[mcp] ${server.id} list_changed: ${String(error)}`));
+    void this.refreshMcpTools(server.id, { force: true }).catch(error => console.error(`[mcp] ${server.id} list_changed: ${String(error)}`));
   }, server => this.resolveServerSecrets(server).ok
     ? { ...server, env: this.resolveServerSecrets(server).env, headers: this.resolveServerSecrets(server).headers }
     : (() => { throw new RpcError(-32004, `Required vault secret missing for ${server.id}`); })(),
@@ -2776,6 +2805,18 @@ export class GatewayStore {
       server.sourceGroup = patch.sourceGroup.trim() || undefined;
     }
 
+    if (
+      commandOrArgsChanged ||
+      patch.protocol !== undefined ||
+      patch.env !== undefined ||
+      patch.headers !== undefined ||
+      patch.secretRef !== undefined ||
+      patch.allowPrivateNetwork !== undefined ||
+      patch.enabled === true
+    ) {
+      this.invalidateToolsCache(serverId);
+    }
+
     this.markDirty();
     this.downstream.reconcile(this.servers);
     this.emitEvent('server.updated', { serverId });
@@ -2786,6 +2827,7 @@ export class GatewayStore {
     const prev = this.servers.length;
     this.servers = this.servers.filter((s) => s.id !== serverId);
     if (this.servers.length !== prev) {
+      this.toolsCache.delete(serverId);
       this.quarantines = this.quarantines.filter((q) => q.serverId !== serverId);
       this.markDirty();
       this.downstream.reconcile(this.servers);
@@ -4267,12 +4309,79 @@ export class GatewayStore {
     return item;
   }
 
-  public async refreshMcpTools(serverId?: string) {
-    this.downstream.reconcile(this.servers);
-    for (const server of this.servers) {
-      if (server.state !== 'quarantined' && (server.connectOnStart === false || !server.enabled)) server.state = 'offline';
+  private getToolsCacheTtlMs(): number {
+    const raw = process.env.TOOLBOX_TOOLS_CACHE_TTL_MS;
+    if (raw !== undefined && raw.trim() !== '') {
+      const parsed = Number(raw);
+      if (Number.isFinite(parsed) && parsed >= 0) return parsed;
     }
-    const active = this.servers.filter(
+    return DEFAULT_TOOLS_CACHE_TTL_MS;
+  }
+
+  private getRefreshCooldownBaseMs(): number {
+    const raw = process.env.TOOLBOX_TOOLS_REFRESH_COOLDOWN_MS;
+    if (raw !== undefined && raw.trim() !== '') {
+      const parsed = Number(raw);
+      if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+    }
+    return DEFAULT_TOOLS_REFRESH_COOLDOWN_MS;
+  }
+
+  private isTransientRefreshError(message: string): boolean {
+    return /(429|rate\s*limit|too many requests|socket hang up|econnreset|etimedout|econnrefused|timeout|timed out|fetch failed|network)/i.test(message);
+  }
+
+  private computeRefreshCooldownMs(consecutiveFailures: number, message: string): number {
+    const base = this.getRefreshCooldownBaseMs();
+    if (base <= 0) return 0;
+    const isRateLimit = /(429|rate\s*limit|too many requests)/i.test(message);
+    const effectiveBase = isRateLimit && process.env.TOOLBOX_TOOLS_REFRESH_COOLDOWN_MS === undefined
+      ? Math.max(base, 60_000)
+      : base;
+    return Math.min(MAX_TOOLS_REFRESH_COOLDOWN_MS, effectiveBase * Math.pow(2, Math.max(0, consecutiveFailures - 1)));
+  }
+
+  private getOrCreateToolsCacheMeta(serverId: string): ServerToolsCacheMeta {
+    let meta = this.toolsCache.get(serverId);
+    if (!meta) {
+      meta = { consecutiveFailures: 0 };
+      this.toolsCache.set(serverId, meta);
+    }
+    return meta;
+  }
+
+  public invalidateToolsCache(serverId?: string): void {
+    const resetMeta = (meta: ServerToolsCacheMeta) => {
+      meta.lastSyncedAt = undefined;
+      meta.cooldownUntil = undefined;
+      meta.consecutiveFailures = 0;
+      meta.lastRefreshError = undefined;
+    };
+    if (serverId) {
+      const meta = this.toolsCache.get(serverId);
+      if (meta) resetMeta(meta);
+      return;
+    }
+    for (const meta of this.toolsCache.values()) {
+      resetMeta(meta);
+    }
+  }
+
+  public getToolsCacheMeta(serverId: string): Omit<ServerToolsCacheMeta, 'inFlightRefresh'> & { inFlight: boolean } | undefined {
+    const meta = this.toolsCache.get(serverId);
+    if (!meta) return undefined;
+    return {
+      lastSyncedAt: meta.lastSyncedAt,
+      cooldownUntil: meta.cooldownUntil,
+      consecutiveFailures: meta.consecutiveFailures,
+      lastErrorAt: meta.lastErrorAt,
+      lastRefreshError: meta.lastRefreshError,
+      inFlight: Boolean(meta.inFlightRefresh),
+    };
+  }
+
+  private getActiveMcpServers(serverId?: string): McpServer[] {
+    return this.servers.filter(
       (s) =>
         (!serverId || s.id === serverId) &&
         s.enabled &&
@@ -4281,31 +4390,106 @@ export class GatewayStore {
         (s.origin !== 'fixture' || this.visibility.showFixtures) &&
         ['stdio', 'http', 'sse'].includes(s.protocol)
     );
-    for (const server of active) {
-      try {
-        if (server.protocol === 'stdio') {
-          assertStdioServerAllowed(server);
-          const tools = await this.downstream.list(server);
-          this.acceptDownstreamTools(server, tools);
-          const resources = await this.downstream.listResources(server);
-          const resourceTemplates = await this.downstream.listResourceTemplates(server);
-          const prompts = await this.downstream.listPrompts(server);
-          this.acceptDiscoveredMetadata(server, resources, prompts, resourceTemplates);
-          if (server.state !== 'quarantined') {
-            server.state = server.enabled ? 'ok' : 'offline';
-          }
-          server.lastError = undefined;
-        } else {
-          const synced = await this.syncRealServer(server.id);
-          if (!synced.ok) throw new Error(synced.error || 'Remote MCP sync failed');
-        }
-        this.scheduleSave();
-      } catch (error) {
-        console.error(`[mcp] ${server.id}: ${String(error)}`);
-        server.lastError = this.redactSensitiveText((error as Error)?.message || String(error)).slice(0, 260);
-        if (server.state !== 'quarantined' && server.state !== 'degraded') server.state = 'offline';
+  }
+
+  public async ensureMcpToolsReady(): Promise<void> {
+    this.downstream.reconcile(this.servers);
+    const now = Date.now();
+    const pendingServers = this.getActiveMcpServers().filter((server) => {
+      const meta = this.toolsCache.get(server.id);
+      if (meta?.inFlightRefresh) return true;
+      if (meta?.lastSyncedAt !== undefined) return false;
+      if (meta?.cooldownUntil && now < meta.cooldownUntil) return false;
+      return true;
+    });
+    if (pendingServers.length === 0) return;
+    await Promise.all(
+      pendingServers.map((server) => this.refreshServerWithCache(server, { coldStartOnly: true }))
+    );
+  }
+
+  public async refreshMcpTools(serverId?: string, options: RefreshMcpToolsOptions = {}): Promise<void> {
+    this.downstream.reconcile(this.servers);
+    for (const server of this.servers) {
+      if (server.state !== 'quarantined' && (server.connectOnStart === false || !server.enabled)) server.state = 'offline';
+    }
+    const active = this.getActiveMcpServers(serverId);
+    await Promise.all(
+      active.map((server) => this.refreshServerWithCache(server, options))
+    );
+  }
+
+  private async refreshServerWithCache(server: McpServer, options: RefreshMcpToolsOptions = {}): Promise<SyncRealServerResult> {
+    const meta = this.getOrCreateToolsCacheMeta(server.id);
+    if (meta.inFlightRefresh) {
+      return meta.inFlightRefresh;
+    }
+
+    const now = Date.now();
+    if (options.coldStartOnly) {
+      if (meta.lastSyncedAt !== undefined) {
+        return { ok: true, server, discoveredCount: server.tools.length, cached: true, skippedReason: 'ttl' };
+      }
+      if (meta.cooldownUntil && now < meta.cooldownUntil) {
+        return { ok: false, server, error: meta.lastRefreshError || 'Downstream in cooldown', cached: true, skippedReason: 'cooldown' };
+      }
+    } else if (!options.force) {
+      if (meta.cooldownUntil && now < meta.cooldownUntil) {
+        return { ok: false, server, error: meta.lastRefreshError || 'Downstream in cooldown', cached: true, skippedReason: 'cooldown' };
+      }
+      const ttlMs = this.getToolsCacheTtlMs();
+      if (meta.lastSyncedAt !== undefined && ttlMs > 0 && now - meta.lastSyncedAt < ttlMs) {
+        return { ok: true, server, discoveredCount: server.tools.length, cached: true, skippedReason: 'ttl' };
       }
     }
+
+    if (server.protocol !== 'stdio') {
+      return this.runSingleflightServerSync(server, meta);
+    }
+
+    const promise = (async (): Promise<SyncRealServerResult> => {
+      try {
+        assertStdioServerAllowed(server);
+        const tools = await this.downstream.list(server);
+        this.acceptDownstreamTools(server, tools);
+        const resources = await this.downstream.listResources(server);
+        const resourceTemplates = await this.downstream.listResourceTemplates(server);
+        const prompts = await this.downstream.listPrompts(server);
+        this.acceptDiscoveredMetadata(server, resources, prompts, resourceTemplates);
+        if (server.state !== 'quarantined') {
+          server.state = server.enabled ? 'ok' : 'offline';
+        }
+        server.lastError = undefined;
+        meta.lastSyncedAt = Date.now();
+        meta.consecutiveFailures = 0;
+        meta.cooldownUntil = undefined;
+        meta.lastRefreshError = undefined;
+        this.scheduleSave();
+        return { ok: true, server, discoveredCount: server.tools.length };
+      } catch (error) {
+        console.error(`[mcp] ${server.id}: ${String(error)}`);
+        const msg = this.redactSensitiveText((error as Error)?.message || String(error)).slice(0, 260);
+        server.lastError = msg;
+        if (server.state !== 'quarantined') {
+          server.state = server.tools.length > 0 && this.isTransientRefreshError(msg) ? 'degraded' : 'offline';
+        }
+        meta.consecutiveFailures += 1;
+        meta.lastErrorAt = Date.now();
+        meta.lastRefreshError = msg;
+        const cooldownMs = this.computeRefreshCooldownMs(meta.consecutiveFailures, msg);
+        if (cooldownMs > 0) {
+          meta.cooldownUntil = meta.lastErrorAt + cooldownMs;
+        }
+        return { ok: false, server, error: msg };
+      }
+    })().finally(() => {
+      if (meta.inFlightRefresh === promise) {
+        meta.inFlightRefresh = undefined;
+      }
+    });
+
+    meta.inFlightRefresh = promise;
+    return promise;
   }
 
   private servicePrefix(serverId: string): string {
@@ -5238,20 +5422,51 @@ export class GatewayStore {
     };
   }
 
-  public async syncRealServer(serverId: string): Promise<{
-    ok: boolean;
-    server?: McpServer;
-    discoveredCount?: number;
-    quarantined?: boolean;
-    error?: string;
-  }> {
+  public async syncRealServer(serverId: string, options: { force?: boolean } = { force: true }): Promise<SyncRealServerResult> {
     const server = this.servers.find((s) => s.id === serverId);
     if (!server) {
       return { ok: false, error: '未找到指定 MCP Server。' };
     }
 
+    const meta = this.getOrCreateToolsCacheMeta(server.id);
+    if (meta.inFlightRefresh) {
+      return meta.inFlightRefresh;
+    }
+
+    if (options.force === false) {
+      const now = Date.now();
+      if (meta.cooldownUntil && now < meta.cooldownUntil) {
+        return { ok: false, server, error: meta.lastRefreshError || 'Downstream in cooldown', cached: true, skippedReason: 'cooldown' };
+      }
+      const ttlMs = this.getToolsCacheTtlMs();
+      if (meta.lastSyncedAt !== undefined && ttlMs > 0 && now - meta.lastSyncedAt < ttlMs) {
+        return { ok: true, server, discoveredCount: server.tools.length, cached: true, skippedReason: 'ttl' };
+      }
+    }
+
+    return this.runSingleflightServerSync(server, meta);
+  }
+
+  private runSingleflightServerSync(server: McpServer, meta: ServerToolsCacheMeta): Promise<SyncRealServerResult> {
+    if (meta.inFlightRefresh) {
+      return meta.inFlightRefresh;
+    }
+    const promise = this.executeRealServerSync(server, meta).finally(() => {
+      if (meta.inFlightRefresh === promise) {
+        meta.inFlightRefresh = undefined;
+      }
+    });
+    meta.inFlightRefresh = promise;
+    return promise;
+  }
+
+  private async executeRealServerSync(server: McpServer, meta: ServerToolsCacheMeta): Promise<SyncRealServerResult> {
     if (server.origin !== 'real') {
-      const pinged = this.pingServer(serverId);
+      const pinged = this.pingServer(server.id);
+      meta.lastSyncedAt = Date.now();
+      meta.consecutiveFailures = 0;
+      meta.cooldownUntil = undefined;
+      meta.lastRefreshError = undefined;
       return { ok: true, server: pinged || server, discoveredCount: server.tools.length };
     }
 
@@ -5260,6 +5475,11 @@ export class GatewayStore {
       const msg = `缺少 Vault 密钥：${secrets.missingKeys.join(', ')}`;
       server.state = 'degraded';
       server.lastError = msg;
+      meta.consecutiveFailures += 1;
+      meta.lastErrorAt = Date.now();
+      meta.lastRefreshError = msg;
+      const cooldownMs = this.computeRefreshCooldownMs(meta.consecutiveFailures, msg);
+      if (cooldownMs > 0) meta.cooldownUntil = meta.lastErrorAt + cooldownMs;
       this.emitEvent('server.updated', { serverId: server.id });
       return {
         ok: false,
@@ -5336,6 +5556,10 @@ export class GatewayStore {
         this.emitEvent('server.updated', { serverId: server.id });
       }
 
+      meta.lastSyncedAt = Date.now();
+      meta.consecutiveFailures = 0;
+      meta.cooldownUntil = undefined;
+      meta.lastRefreshError = undefined;
       this.markDirty();
       return {
         ok: true,
@@ -5367,8 +5591,15 @@ export class GatewayStore {
         server.lastError = msg;
         this.scheduleSave();
       } else {
-        server.state = 'offline';
+        server.state = server.tools.length > 0 && this.isTransientRefreshError(msg) ? 'degraded' : 'offline';
         server.lastError = msg;
+      }
+      meta.consecutiveFailures += 1;
+      meta.lastErrorAt = Date.now();
+      meta.lastRefreshError = msg;
+      const cooldownMs = this.computeRefreshCooldownMs(meta.consecutiveFailures, msg);
+      if (cooldownMs > 0) {
+        meta.cooldownUntil = meta.lastErrorAt + cooldownMs;
       }
       this.emitEvent('server.updated', { serverId: server.id });
       return {
