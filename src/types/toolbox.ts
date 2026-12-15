@@ -388,17 +388,67 @@ export interface HitlApproval {
   sessionId?: string;
 }
 
+export type AuditOutcome = 'ok' | 'blocked' | 'pending_approval' | 'trusted' | 'redacted' | 'error';
+
 export interface AuditRpcEvent {
   origin?: DataOrigin;
   id: string;
+  correlationId?: string;
   timestamp: string;
   host: string;
+  clientName?: string;
+  bot?: string;
+  sessionId?: string;
+  transport?: TransportProtocol;
   method: string;
+  rpcMethod?: string;
+  metaTool?: string;
+  targetServer?: string;
+  toolName?: string;
   stepIndex?: number;
-  outcome: 'ok' | 'blocked' | 'pending_approval' | 'trusted';
+  outcome: AuditOutcome;
   latencyMs: number;
+  requestSummary?: string;
+  responseSummary?: string;
+  errorMessage?: string;
   requestPayload: Record<string, unknown>;
   responsePayload: Record<string, unknown>;
+}
+
+export interface AuditAgentSummary {
+  callerKey: string;
+  host: string;
+  clientName?: string;
+  bot?: string;
+  transport?: TransportProtocol;
+  totalCalls: number;
+  okCount: number;
+  blockedCount: number;
+  errorCount: number;
+  redactedCount: number;
+  pendingApprovalCount: number;
+  avgLatencyMs: number;
+  lastSeenAt: string;
+  lastToolName?: string;
+  recentTools: string[];
+}
+
+export interface AuditSummaryStats {
+  totalCalls: number;
+  okCount: number;
+  blockedCount: number;
+  errorCount: number;
+  redactedCount: number;
+  pendingApprovalCount: number;
+  activeCallers: number;
+  avgLatencyMs: number;
+}
+
+export interface AuditQueryResponse {
+  entries: AuditRpcEvent[];
+  total: number;
+  summary: AuditSummaryStats;
+  callers: AuditAgentSummary[];
 }
 
 export interface GatewaySummaryMetrics {

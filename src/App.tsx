@@ -20,9 +20,10 @@ import { KnowledgeView } from './components/KnowledgeView';
 import { VaultView } from './components/VaultView';
 import { SyncVaultView } from './components/SyncVaultView';
 import { SandboxDocsView } from './components/SandboxDocsView';
+import { ObservabilityView } from './components/ObservabilityView';
 import { ConsoleLoginView } from './components/ConsoleLoginView';
 
-type ViewId = 'home' | 'gateway' | 'skills' | 'kb' | 'vault' | 'sync' | 'sandbox';
+type ViewId = 'home' | 'gateway' | 'skills' | 'kb' | 'vault' | 'audit' | 'sync' | 'sandbox';
 
 const VIEWS: Array<{ id: Exclude<ViewId, 'sync'>; name: string; ic: ProtoIconName }> = [
   { id: 'home', name: '总览', ic: 'home' },
@@ -30,6 +31,7 @@ const VIEWS: Array<{ id: Exclude<ViewId, 'sync'>; name: string; ic: ProtoIconNam
   { id: 'skills', name: 'Skill 中心', ic: 'puzzle' },
   { id: 'kb', name: '知识库 RAG', ic: 'book' },
   { id: 'vault', name: '密钥管理', ic: 'key' },
+  { id: 'audit', name: '调用审计', ic: 'inbox' },
   { id: 'sandbox', name: 'JSON-RPC 沙箱与报告', ic: 'terminal' },
 ];
 
@@ -42,6 +44,7 @@ export default function App() {
   const [authRequired, setAuthRequired] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [activeAnchor, setActiveAnchor] = useState<string>('h-alert');
+  const [liveTick, setLiveTick] = useState<number>(0);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
@@ -77,6 +80,12 @@ export default function App() {
           return [
             ['v-alert', '缺失提醒'],
             ['v-list', '密钥保险箱'],
+          ];
+        case 'audit':
+          return [
+            ['a-stats', '调用概览'],
+            ['a-callers', 'Agent 路由证明'],
+            ['a-logs', '结构化审计日志'],
           ];
         case 'sync':
           return [
@@ -140,6 +149,7 @@ export default function App() {
       if (refreshTimer !== undefined) window.clearTimeout(refreshTimer);
       refreshTimer = window.setTimeout(() => {
         refreshTimer = undefined;
+        setLiveTick((tick) => tick + 1);
         api
           .getState()
           .then(setState)
@@ -931,6 +941,13 @@ export default function App() {
                 const fresh = await api.getState();
                 setState(fresh);
               }}
+            />
+          ) : view === 'audit' ? (
+            <ObservabilityView
+              state={state}
+              liveTick={liveTick}
+              onToast={showToast}
+              onCopy={handleCopy}
             />
           ) : view === 'sync' ? (
             <SyncVaultView

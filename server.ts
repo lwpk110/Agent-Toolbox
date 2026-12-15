@@ -1188,6 +1188,50 @@ app.get('/api/v1/state', (_req, res) => {
   sendOk(res, gatewayStore.getSnapshot());
 });
 
+function parseAuditQueryFilter(req: express.Request) {
+  const str = (val: unknown) => (typeof val === 'string' && val.trim() ? val.trim() : undefined);
+  const num = (val: unknown) => {
+    if (typeof val !== 'string' || !val.trim()) return undefined;
+    const parsed = Number(val);
+    return Number.isFinite(parsed) ? parsed : undefined;
+  };
+  return {
+    host: str(req.query.host),
+    outcome: str(req.query.outcome),
+    tool: str(req.query.tool),
+    server: str(req.query.server),
+    search: str(req.query.q) || str(req.query.search),
+    from: str(req.query.from),
+    to: str(req.query.to),
+    limit: num(req.query.limit),
+    offset: num(req.query.offset),
+  };
+}
+
+app.get('/api/v1/audit', (req, res) => {
+  sendOk(res, gatewayStore.queryAuditLogs(parseAuditQueryFilter(req)));
+});
+
+app.get('/api/v1/audit/export', (req, res) => {
+  const rawFormat = typeof req.query.format === 'string' ? req.query.format.trim().toLowerCase() : 'json';
+  if (rawFormat !== 'json' && rawFormat !== 'jsonl' && rawFormat !== 'csv') {
+    sendErr(res, 400, 'INVALID_EXPORT_FORMAT', 'format 必须是 json、jsonl 或 csv。');
+    return;
+  }
+  const { content } = gatewayStore.exportAuditLogs(parseAuditQueryFilter(req), rawFormat);
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const ext = rawFormat;
+  const contentType =
+    rawFormat === 'csv'
+      ? 'text/csv; charset=utf-8'
+      : rawFormat === 'jsonl'
+      ? 'application/x-ndjson; charset=utf-8'
+      : 'application/json; charset=utf-8';
+  res.setHeader('Content-Type', contentType);
+  res.setHeader('Content-Disposition', `attachment; filename="agent-toolbox-audit-${stamp}.${ext}"`);
+  res.send(content);
+});
+
 app.get('/api/v1/events', (req, res) => {
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache');
@@ -2593,16 +2637,31 @@ async function postMcp(req: express.Request, res: express.Response, streamable: 
     res.setHeader('Mcp-Session-Id', existingSession.id);
   }
 
-  const clientName = messages[0]?.params?.clientInfo?.name;
+  const clientName = typeof messages[0]?.params?.clientInfo?.name === 'string'
+    ? messages[0].params.clientInfo.name.trim()
+    : existingSession?.clientName;
+  const requestedBot = (typeof req.query?.bot === 'string' ? req.query.bot.trim() : '') || req.get('x-toolbox-bot')?.trim() || undefined;
+  const bot = existingSession?.bot || requestedBot;
+  const headerTransport = req.get('x-toolbox-transport')?.trim().toLowerCase();
+  const transport: 'stdio' | 'http' | 'sse' =
+    existingSession?.transport ||
+    (headerTransport === 'stdio' ? 'stdio' : streamable ? 'http' : 'sse');
+  const correlationId = req.get('x-correlation-id')?.trim() || undefined;
   const host = existingSession?.host || legacy?.host || requestedHost ||
-    (typeof clientName === 'string' && normalizeMcpHostName(clientName)) || 'Codex CLI';
+    (clientName && normalizeMcpHostName(clientName)) || 'Codex CLI';
   const cleanups: Array<() => void> = [];
   const cleanup = () => { for (const close of cleanups.splice(0)) close(); };
   res.once('close', cleanup);
   let streaming = false;
   try {
     const result = await handleMcpMessage(req.body, {
-      hostName: host, sessionId: existingSession?.id, sessionSignal: existingSession?.lifetime.signal,
+      hostName: host,
+      clientName,
+      bot,
+      transport,
+      correlationId,
+      sessionId: existingSession?.id,
+      sessionSignal: existingSession?.lifetime.signal,
       onResponseWritten: close => cleanups.push(close),
       startProgress: () => {
         if (!existingSession || existingSession.lifetime.signal.aborted) return () => false;
@@ -2617,7 +2676,7 @@ async function postMcp(req: express.Request, res: express.Response, streamable: 
     if (res.destroyed) return;
     if (!existingSession && (Array.isArray(result) ? result : [result]).some(reply => reply?.result?.serverInfo)) {
       if (legacy && (legacy.response.destroyed || legacy.response.writableEnded)) return sessionNotFound(res);
-      const session = mcpSessions.issue(host, mcpOwner(req));
+      const session = mcpSessions.issue(host, mcpOwner(req), { clientName, bot, transport });
       if (legacy) {
         clearTimeout(legacy.handshakeTimeout);
         legacy.bind(session);

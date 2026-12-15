@@ -1,0 +1,390 @@
+import { afterEach, describe, expect, test } from 'bun:test';
+import { spawn, type ChildProcess } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { AuditStore } from '../src/server/auditStore';
+import { GatewayStore } from '../src/server/gatewayStore';
+import { createMcpHandler } from '../src/server/mcpHandler';
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix = 'observability-audit-'): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function makeStore(showDemo = false): { store: GatewayStore; dir: string; dataFile: string; auditLogFile: string } {
+  const dir = makeTempDir();
+  const dataFile = path.join(dir, 'gateway-state.json');
+  const lockFile = path.join(dir, 'toolbox.lock.json');
+  const auditLogFile = path.join(dir, 'audit-logs.jsonl');
+  const store = new GatewayStore({ dataFile, lockFile, auditLogFile });
+  store.setVisibility({ showDemo, showFixtures: false });
+  return { store, dir, dataFile, auditLogFile };
+}
+
+async function getFreePort(): Promise<number> {
+  const srv = net.createServer();
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+  const port = (srv.address() as net.AddressInfo).port;
+  await new Promise<void>((r) => srv.close(() => r()));
+  return port;
+}
+
+async function stopChild(child: ChildProcess): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  const exited = new Promise<void>((r) => child.once('exit', () => r()));
+  child.kill('SIGTERM');
+  await exited;
+}
+
+afterEach(async () => {
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  for (const dir of tempDirs.splice(0)) {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe('Observability & Structured Audit Logging', () => {
+  test('records structured audit entries for initialize, tools/list, knowledge, skill, and errors with caller attribution', async () => {
+    const { store, auditLogFile } = makeStore(false);
+    const handler = createMcpHandler(store);
+
+    // 1. initialize with caller attribution
+    const initRes = await handler(
+      {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-06-18',
+          clientInfo: { name: 'codex-agent', version: '1.0.0' },
+          capabilities: {},
+        },
+      },
+      {
+        hostName: 'Codex CLI',
+        clientName: 'codex-agent',
+        bot: 'deploy-bot',
+        transport: 'stdio',
+        sessionId: 'sess-123',
+        correlationId: 'trace-init-001',
+      }
+    );
+    expect(initRes.result.serverInfo.name).toBe('agent-toolbox');
+
+    // 2. tools/list
+    await handler(
+      { jsonrpc: '2.0', id: 2, method: 'tools/list' },
+      {
+        hostName: 'Codex CLI',
+        clientName: 'codex-agent',
+        bot: 'deploy-bot',
+        transport: 'stdio',
+        sessionId: 'sess-123',
+      }
+    );
+
+    // 3. Knowledge remember + search
+    const remRes = await handler(
+      {
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: {
+          name: 'toolbox__remember',
+          arguments: { topic: 'audit-test-topic', content: 'Always route agents through Agent-Toolbox.' },
+        },
+      },
+      {
+        hostName: 'Codex CLI',
+        clientName: 'codex-agent',
+        bot: 'deploy-bot',
+        transport: 'stdio',
+        sessionId: 'sess-123',
+        correlationId: 'trace-remember-001',
+      }
+    );
+    expect(remRes.error).toBeUndefined();
+
+    const searchRes = await handler(
+      {
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'tools/call',
+        params: {
+          name: 'toolbox__search_knowledge',
+          arguments: { query: 'Agent-Toolbox' },
+        },
+      },
+      {
+        hostName: 'Claude Code',
+        clientName: 'claude-code',
+        transport: 'http',
+        sessionId: 'sess-456',
+      }
+    );
+    expect(searchRes.error).toBeUndefined();
+
+    // 4. Skill load error (unknown skill -> error outcome)
+    const errRes = await handler(
+      {
+        jsonrpc: '2.0',
+        id: 5,
+        method: 'tools/call',
+        params: {
+          name: 'toolbox__load_skill',
+          arguments: { skillId: 'non-existent-skill' },
+        },
+      },
+      {
+        hostName: 'Claude Code',
+        clientName: 'claude-code',
+        transport: 'http',
+        sessionId: 'sess-456',
+      }
+    );
+    expect(errRes.error).toBeDefined();
+
+    const queried = store.queryAuditLogs({});
+    expect(queried.total).toBe(5);
+    expect(queried.summary.totalCalls).toBe(5);
+    expect(queried.summary.activeCallers).toBe(2);
+    expect(queried.callers.map((c) => c.host).sort()).toEqual(['Claude Code', 'Codex CLI']);
+
+    const codexCaller = queried.callers.find((c) => c.host === 'Codex CLI')!;
+    expect(codexCaller.bot).toBe('deploy-bot');
+    expect(codexCaller.transport).toBe('stdio');
+    expect(codexCaller.totalCalls).toBe(3);
+    expect(codexCaller.okCount).toBe(3);
+
+    const claudeCaller = queried.callers.find((c) => c.host === 'Claude Code')!;
+    expect(claudeCaller.transport).toBe('http');
+    expect(claudeCaller.totalCalls).toBe(2);
+    expect(claudeCaller.okCount).toBe(1);
+    expect(claudeCaller.errorCount).toBe(1);
+
+    const rememberLog = queried.entries.find((e) => e.correlationId === 'trace-remember-001')!;
+    expect(rememberLog.metaTool).toBe('toolbox__remember');
+    expect(rememberLog.targetServer).toBe('knowledge');
+    expect(rememberLog.outcome).toBe('ok');
+    expect(rememberLog.transport).toBe('stdio');
+    expect(rememberLog.bot).toBe('deploy-bot');
+
+    // Persisted on disk in JSONL
+    expect(fs.existsSync(auditLogFile)).toBe(true);
+    const lines = fs.readFileSync(auditLogFile, 'utf8').trim().split('\n');
+    expect(lines.length).toBe(5);
+  });
+
+  test('persists real audit logs across store reload and enforces bounded retention', () => {
+    const dir = makeTempDir();
+    const auditLogFile = path.join(dir, 'audit-logs.jsonl');
+    const store1 = new AuditStore({ logFile: auditLogFile, maxEvents: 50 });
+
+    for (let i = 0; i < 65; i++) {
+      store1.append({
+        origin: 'real',
+        id: `evt-${i}`,
+        correlationId: `corr-${i}`,
+        timestamp: new Date(Date.now() + i * 1000).toISOString(),
+        host: 'Codex CLI',
+        method: 'toolbox__search_knowledge',
+        toolName: 'toolbox__search_knowledge',
+        outcome: 'ok',
+        latencyMs: 5,
+        requestPayload: {},
+        responsePayload: {},
+      });
+    }
+
+    const store2 = new AuditStore({ logFile: auditLogFile, maxEvents: 50 });
+    const all = store2.getAll(false);
+    expect(all.length).toBe(50);
+    expect(all[0].id).toBe('evt-64');
+    expect(all[49].id).toBe('evt-15');
+  });
+
+  test('redacts secrets in persisted and exported audit logs and isolates demo entries when showDemo is off', async () => {
+    const { store, auditLogFile } = makeStore(false);
+    const secretVal = 'secret-pat-observability-987654';
+    store.setVaultSecret('AUDIT_TEST_TOKEN', secretVal);
+
+    const handler = createMcpHandler(store);
+    // Blocked call with secret in arguments
+    const blockedRes = await handler(
+      {
+        jsonrpc: '2.0',
+        id: 'sec-1',
+        method: 'tools/call',
+        params: {
+          name: 'toolbox__search_knowledge',
+          arguments: { query: `token=${secretVal}` },
+        },
+      },
+      { hostName: 'Codex CLI', transport: 'stdio' }
+    );
+    expect(blockedRes.error?.code).toBe(-32007);
+
+    // Ensure secret never appears on disk or in any export format
+    const rawDisk = fs.readFileSync(auditLogFile, 'utf8');
+    expect(rawDisk).not.toContain(secretVal);
+    expect(rawDisk).toContain('[REDACTED_BY_TOOLBOX]');
+
+    for (const fmt of ['json', 'jsonl', 'csv'] as const) {
+      const exported = store.exportAuditLogs({}, fmt);
+      expect(exported.count).toBe(1);
+      expect(exported.content).not.toContain(secretVal);
+      expect(exported.content).toContain('[REDACTED_BY_TOOLBOX]');
+    }
+
+    // Enable demo temporarily to generate a demo event, then turn demo off
+    store.setVisibility({ showDemo: true });
+    store.executeRpc({ hostName: 'Codex CLI', stepIndex: 0 });
+    expect(store.queryAuditLogs({}).total).toBe(2);
+
+    store.setVisibility({ showDemo: false });
+    const realOnly = store.queryAuditLogs({});
+    expect(realOnly.total).toBe(1);
+    expect(realOnly.entries.every((e) => e.origin !== 'demo')).toBe(true);
+    const exportedRealOnly = store.exportAuditLogs({}, 'json');
+    expect(exportedRealOnly.count).toBe(1);
+    expect(exportedRealOnly.content).not.toContain('"origin": "demo"');
+  });
+
+  test('exposes authenticated /api/v1/audit and /api/v1/audit/export endpoints with HTTP caller attribution', async () => {
+    const dir = makeTempDir('toolbox-audit-http-');
+    const port = await getFreePort();
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const token = crypto.randomUUID();
+
+    const child = spawn('node', ['--import', 'tsx/esm', 'server.ts', '--production'], {
+      env: {
+        ...process.env,
+        PORT: String(port),
+        TOOLBOX_MCP_TOKEN: token,
+        TOOLBOX_HOME: dir,
+        TOOLBOX_DATA_FILE: path.join(dir, 'state.json'),
+        TOOLBOX_LOCK_FILE: path.join(dir, 'toolbox.lock.json'),
+        TOOLBOX_AUDIT_LOG_FILE: path.join(dir, 'audit-logs.jsonl'),
+        TOOLBOX_DEMO_DATA: 'off',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    try {
+      let ready = false;
+      for (let i = 0; i < 80; i++) {
+        try {
+          if ((await fetch(`${baseUrl}/health`)).ok) {
+            ready = true;
+            break;
+          }
+        } catch {
+          // wait
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      expect(ready).toBe(true);
+
+      // 1. Unauthenticated /api/v1/audit is rejected
+      const unauthRes = await fetch(`${baseUrl}/api/v1/audit`);
+      expect(unauthRes.status).toBe(401);
+
+      // 2. Make an MCP initialize + tools/call with caller headers
+      const initRes = await fetch(`${baseUrl}/api/mcp`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          'X-Toolbox-Host': 'codex',
+          'X-Toolbox-Bot': 'qa-bot',
+          'X-Toolbox-Transport': 'stdio',
+          'X-Correlation-Id': 'http-trace-101',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: {
+            protocolVersion: '2025-06-18',
+            clientInfo: { name: 'codex-cli', version: '1.0' },
+            capabilities: {},
+          },
+        }),
+      });
+      expect(initRes.status).toBe(200);
+      const sessionId = initRes.headers.get('mcp-session-id');
+      expect(Boolean(sessionId)).toBe(true);
+
+      const callRes = await fetch(`${baseUrl}/api/mcp`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          'Mcp-Session-Id': sessionId!,
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: {
+            name: 'toolbox__search_knowledge',
+            arguments: { query: 'gateway' },
+          },
+        }),
+      });
+      expect(callRes.status).toBe(200);
+
+      // 3. Log in to console
+      const loginRes = await fetch(`${baseUrl}/console/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+        body: JSON.stringify({ credential: token }),
+      });
+      expect(loginRes.status).toBe(200);
+      const cookie = loginRes.headers.get('set-cookie')!.split(';')[0];
+
+      // 4. Query /api/v1/audit
+      const auditRes = await fetch(`${baseUrl}/api/v1/audit?host=Codex`, {
+        headers: { Cookie: cookie, Origin: baseUrl },
+      });
+      expect(auditRes.status).toBe(200);
+      const auditBody = (await auditRes.json()) as { ok: boolean; data: any };
+      expect(auditBody.ok).toBe(true);
+      expect(auditBody.data.total).toBe(2);
+      expect(auditBody.data.callers[0].bot).toBe('qa-bot');
+      expect(auditBody.data.callers[0].transport).toBe('stdio');
+
+      // 5. Export JSON, JSONL, CSV
+      const jsonExport = await fetch(`${baseUrl}/api/v1/audit/export?format=json`, {
+        headers: { Cookie: cookie, Origin: baseUrl },
+      });
+      expect(jsonExport.status).toBe(200);
+      expect(jsonExport.headers.get('content-disposition')).toContain('.json');
+      const parsedJson = await jsonExport.json();
+      expect(parsedJson.total).toBe(2);
+
+      const jsonlExport = await fetch(`${baseUrl}/api/v1/audit/export?format=jsonl`, {
+        headers: { Cookie: cookie, Origin: baseUrl },
+      });
+      expect(jsonlExport.status).toBe(200);
+      const jsonlLines = (await jsonlExport.text()).trim().split('\n');
+      expect(jsonlLines.length).toBe(2);
+
+      const csvExport = await fetch(`${baseUrl}/api/v1/audit/export?format=csv`, {
+        headers: { Cookie: cookie, Origin: baseUrl },
+      });
+      expect(csvExport.status).toBe(200);
+      const csvText = await csvExport.text();
+      expect(csvText.split('\n')[0]).toContain('correlationId');
+      expect(csvText).toContain('qa-bot');
+    } finally {
+      await stopChild(child);
+    }
+  });
+});

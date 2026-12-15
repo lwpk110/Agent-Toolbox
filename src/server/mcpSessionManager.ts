@@ -1,9 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import type { Response } from 'express';
+import type { TransportProtocol } from '../types/toolbox';
 
 export interface McpSession {
   id: string;
   host: string;
+  clientName?: string;
+  bot?: string;
+  transport?: TransportProtocol;
   owner: 'token' | 'anonymous';
   activity: number;
   inFlight: number;
@@ -55,10 +59,22 @@ export class McpSessionManager {
     this.initializing--;
   }
 
-  issue(host: string, owner: McpSession['owner']): McpSession {
+  issue(
+    host: string,
+    owner: McpSession['owner'],
+    meta?: { clientName?: string; bot?: string; transport?: TransportProtocol },
+  ): McpSession {
     const session: McpSession = {
-      id: randomUUID(), host, owner, activity: performance.now(),
-      inFlight: 0, streams: new Set(), lifetime: new AbortController(),
+      id: randomUUID(),
+      host,
+      ...(meta?.clientName ? { clientName: meta.clientName } : {}),
+      ...(meta?.bot ? { bot: meta.bot } : {}),
+      ...(meta?.transport ? { transport: meta.transport } : {}),
+      owner,
+      activity: performance.now(),
+      inFlight: 0,
+      streams: new Set(),
+      lifetime: new AbortController(),
     };
     this.mcpClients.set(session.id, session);
     return session;

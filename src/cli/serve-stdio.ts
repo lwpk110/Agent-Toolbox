@@ -18,5 +18,7 @@ await runStdioBridge({
         return fallbackUrl;
       },
   host: process.env.TOOLBOX_HOST || '',
+  bot: process.env.TOOLBOX_BOT || '',
+  transport: 'stdio',
   credentials: mcpHeaders,
 });

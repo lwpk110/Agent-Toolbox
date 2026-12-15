@@ -1,4 +1,5 @@
 import type {
+  AuditQueryResponse,
   CodexIntegrationStatus,
   CodexTargetPlatform,
   ExposureMode,
@@ -536,4 +537,46 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({}),
     }).then((r) => r.data),
+
+  getAuditLogs: (params?: {
+    host?: string;
+    outcome?: string;
+    tool?: string;
+    server?: string;
+    q?: string;
+    from?: string;
+    to?: string;
+    limit?: number;
+    offset?: number;
+  }) => {
+    const query = new URLSearchParams();
+    if (params) {
+      for (const [key, value] of Object.entries(params)) {
+        if (value !== undefined && value !== '') query.set(key, String(value));
+      }
+    }
+    const suffix = query.toString() ? `?${query.toString()}` : '';
+    return requestJson<{ ok: true; data: AuditQueryResponse }>(`/api/v1/audit${suffix}`).then((r) => r.data);
+  },
+
+  getAuditExportUrl: (
+    format: 'json' | 'jsonl' | 'csv',
+    params?: {
+      host?: string;
+      outcome?: string;
+      tool?: string;
+      server?: string;
+      q?: string;
+      from?: string;
+      to?: string;
+    }
+  ) => {
+    const query = new URLSearchParams({ format });
+    if (params) {
+      for (const [key, value] of Object.entries(params)) {
+        if (value !== undefined && value !== '') query.set(key, String(value));
+      }
+    }
+    return `/api/v1/audit/export?${query.toString()}`;
+  },
 };
