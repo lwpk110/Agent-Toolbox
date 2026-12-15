@@ -6,6 +6,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { AuditStore } from '../src/server/auditStore';
+import { classifyAuditEvent } from '../src/lib/auditClassification';
 import { GatewayStore } from '../src/server/gatewayStore';
 import { createMcpHandler } from '../src/server/mcpHandler';
 import {
@@ -388,6 +389,32 @@ describe('Observability & Structured Audit Logging', () => {
       const csvText = await csvExport.text();
       expect(csvText.split('\n')[0]).toContain('correlationId');
       expect(csvText).toContain('qa-bot');
+
+      // 6. New multi-dimensional query & export filters (scope, bot, category)
+      const bizOnlyRes = await fetch(`${baseUrl}/api/v1/audit?scope=business&bot=qa-bot`, {
+        headers: { Cookie: cookie, Origin: baseUrl },
+      });
+      expect(bizOnlyRes.status).toBe(200);
+      const bizBody = (await bizOnlyRes.json()) as { ok: boolean; data: any };
+      expect(bizBody.data.total).toBe(1);
+      expect(bizBody.data.entries[0].metaTool).toBe('toolbox__search_knowledge');
+      expect(bizBody.data.facets.bots).toContain('qa-bot');
+      expect(bizBody.data.facets.counts.business).toBe(1);
+      expect(bizBody.data.facets.counts.protocol).toBe(1);
+
+      const protoOnlyRes = await fetch(`${baseUrl}/api/v1/audit?scope=protocol&bot=qa-bot`, {
+        headers: { Cookie: cookie, Origin: baseUrl },
+      });
+      const protoBody = (await protoOnlyRes.json()) as { ok: boolean; data: any };
+      expect(protoBody.data.total).toBe(1);
+      expect(protoBody.data.entries[0].method).toBe('initialize');
+
+      const bizExportRes = await fetch(`${baseUrl}/api/v1/audit/export?format=json&scope=business&category=knowledge`, {
+        headers: { Cookie: cookie, Origin: baseUrl },
+      });
+      expect(bizExportRes.status).toBe(200);
+      const bizExported = await bizExportRes.json();
+      expect(bizExported.total).toBe(1);
     } finally {
       await stopChild(child);
     }
@@ -456,6 +483,8 @@ describe('Observability & Structured Audit Logging', () => {
         callerKey: 'gateway',
         host: 'gateway',
         totalCalls: 4,
+        businessCalls: 0,
+        protocolCalls: 0,
         okCount: 2,
         blockedCount: 1,
         errorCount: 1,
@@ -469,6 +498,8 @@ describe('Observability & Structured Audit Logging', () => {
         callerKey: 'Codex CLI',
         host: 'Codex CLI',
         totalCalls: 2,
+        businessCalls: 2,
+        protocolCalls: 0,
         okCount: 2,
         blockedCount: 0,
         errorCount: 0,
@@ -517,5 +548,227 @@ describe('Observability & Structured Audit Logging', () => {
       label: '成功',
       cls: 'tag ok',
     });
+  });
+
+  test('protects business tools/call records from high-volume tools/list protocol polling across memory and disk reload', () => {
+    const dir = makeTempDir();
+    const auditLogFile = path.join(dir, 'audit-logs.jsonl');
+    const store1 = new AuditStore({ logFile: auditLogFile, maxEvents: 50, maxProtocolEvents: 15 });
+
+    const baseMs = Date.now();
+    // Record 5 real business calls first
+    for (let i = 0; i < 5; i++) {
+      store1.append({
+        origin: 'real',
+        id: `biz-${i}`,
+        correlationId: `trace-biz-${i}`,
+        timestamp: new Date(baseMs + i * 100).toISOString(),
+        host: 'Codex CLI',
+        bot: 'agent-toolbox',
+        method: 'tools/call',
+        rpcMethod: 'tools/call',
+        metaTool: 'toolbox__call_tool',
+        targetServer: 'io_github_github_github_mcp_server',
+        toolName: 'io_github_github_github_mcp_server__list_issues',
+        outcome: 'ok',
+        latencyMs: 25,
+        requestPayload: {},
+        responsePayload: {},
+      });
+    }
+
+    // Flood with 120 protocol polling events (exceeding maxEvents=50)
+    for (let i = 0; i < 120; i++) {
+      store1.append({
+        origin: 'real',
+        id: `proto-${i}`,
+        correlationId: `trace-proto-${i}`,
+        timestamp: new Date(baseMs + 10_000 + i * 10).toISOString(),
+        host: 'Codex CLI',
+        bot: 'agent-toolbox',
+        method: i % 3 === 0 ? 'initialize' : i % 3 === 1 ? 'ping' : 'tools/list',
+        rpcMethod: i % 3 === 0 ? 'initialize' : i % 3 === 1 ? 'ping' : 'tools/list',
+        outcome: 'ok',
+        latencyMs: 2,
+        requestPayload: {},
+        responsePayload: {},
+      });
+    }
+
+    const bizInMem = store1.query({ scope: 'business' });
+    expect(bizInMem.total).toBe(5);
+    expect(bizInMem.entries.map((e) => e.id)).toEqual(['biz-4', 'biz-3', 'biz-2', 'biz-1', 'biz-0']);
+
+    const protoInMem = store1.query({ scope: 'protocol' });
+    expect(protoInMem.total).toBe(15);
+
+    // Reload from disk and verify business calls were NOT evicted by protocol polling
+    const store2 = new AuditStore({ logFile: auditLogFile, maxEvents: 50, maxProtocolEvents: 15 });
+    const bizReloaded = store2.query({ scope: 'business' });
+    expect(bizReloaded.total).toBe(5);
+    expect(bizReloaded.entries.map((e) => e.id)).toEqual(['biz-4', 'biz-3', 'biz-2', 'biz-1', 'biz-0']);
+  });
+
+  test('classifies capability categories and supports multi-dimensional filtering, facets, and caller prioritization', () => {
+    const dir = makeTempDir();
+    const auditStore = new AuditStore({ logFile: path.join(dir, 'audit-logs.jsonl') });
+    const now = Date.now();
+
+    const events = [
+      {
+        id: 'e-github',
+        bot: 'agent-toolbox',
+        host: 'Codex CLI',
+        method: 'tools/call',
+        rpcMethod: 'tools/call',
+        metaTool: 'toolbox__call_tool',
+        targetServer: 'io_github_github_github_mcp_server',
+        toolName: 'io_github_github_github_mcp_server__get_issue',
+        outcome: 'ok' as const,
+      },
+      {
+        id: 'e-remember',
+        bot: 'ai-web-free',
+        host: 'Claude Code',
+        method: 'toolbox__remember',
+        rpcMethod: 'tools/call',
+        metaTool: 'toolbox__remember',
+        targetServer: 'knowledge',
+        outcome: 'ok' as const,
+      },
+      {
+        id: 'e-mem-search',
+        bot: 'ai-web-free',
+        host: 'Claude Code',
+        method: 'toolbox__search_knowledge',
+        rpcMethod: 'tools/call',
+        metaTool: 'toolbox__search_knowledge',
+        targetServer: 'knowledge',
+        outcome: 'ok' as const,
+        requestPayload: { params: { arguments: { query: 'deploy', includeMemory: true } } },
+        responsePayload: { result: { memories: [{ topic: 'deploy' }], knowledge: [] } },
+      },
+      {
+        id: 'e-kb-search',
+        bot: 'orca-expert',
+        host: 'Codex CLI',
+        method: 'toolbox__search_knowledge',
+        rpcMethod: 'tools/call',
+        metaTool: 'toolbox__search_knowledge',
+        targetServer: 'knowledge',
+        outcome: 'ok' as const,
+        requestPayload: { params: { arguments: { query: 'adr', includeMemory: false } } },
+        responsePayload: { result: { knowledge: [{ title: 'ADR-001' }] } },
+      },
+      {
+        id: 'e-skill',
+        bot: 'orca-expert',
+        host: 'Codex CLI',
+        method: 'toolbox__load_skill',
+        rpcMethod: 'tools/call',
+        metaTool: 'toolbox__load_skill',
+        targetServer: 'skills',
+        outcome: 'ok' as const,
+      },
+      {
+        id: 'e-meta',
+        bot: 'orca-expert',
+        host: 'Codex CLI',
+        method: 'toolbox__discover_capabilities',
+        rpcMethod: 'tools/call',
+        metaTool: 'toolbox__discover_capabilities',
+        targetServer: 'gateway',
+        outcome: 'ok' as const,
+      },
+      {
+        id: 'e-downstream',
+        bot: 'agent-toolbox',
+        host: 'Codex CLI',
+        method: 'tools/call',
+        rpcMethod: 'tools/call',
+        metaTool: 'toolbox__call_tool',
+        targetServer: 'postgres-prod',
+        toolName: 'postgres-prod__query',
+        outcome: 'redacted' as const,
+      },
+      {
+        id: 'e-proto-list',
+        bot: 'orca-expert',
+        host: 'Codex CLI',
+        method: 'tools/list',
+        rpcMethod: 'tools/list',
+        outcome: 'ok' as const,
+      },
+      {
+        id: 'e-proto-notif',
+        bot: 'only-poller-bot',
+        host: 'Codex CLI',
+        method: 'notifications/initialized',
+        rpcMethod: 'notifications/initialized',
+        outcome: 'ok' as const,
+      },
+      {
+        id: 'e-gw',
+        host: 'gateway',
+        method: 'downstream/circuit_open',
+        targetServer: 'postgres-prod',
+        outcome: 'blocked' as const,
+      },
+    ];
+
+    events.forEach((item, idx) => {
+      auditStore.append({
+        origin: 'real',
+        timestamp: new Date(now + idx * 1000).toISOString(),
+        latencyMs: 10 + idx,
+        requestPayload: item.requestPayload ?? {},
+        responsePayload: item.responsePayload ?? {},
+        ...item,
+      });
+    });
+
+    expect(classifyAuditEvent(auditStore.getAll().find((e) => e.id === 'e-github')!).category).toBe('github_mcp');
+    expect(classifyAuditEvent(auditStore.getAll().find((e) => e.id === 'e-remember')!).category).toBe('memory');
+    expect(classifyAuditEvent(auditStore.getAll().find((e) => e.id === 'e-mem-search')!).category).toBe('memory');
+    expect(classifyAuditEvent(auditStore.getAll().find((e) => e.id === 'e-kb-search')!).category).toBe('knowledge');
+    expect(classifyAuditEvent(auditStore.getAll().find((e) => e.id === 'e-skill')!).category).toBe('skill');
+    expect(classifyAuditEvent(auditStore.getAll().find((e) => e.id === 'e-meta')!).category).toBe('meta');
+    expect(classifyAuditEvent(auditStore.getAll().find((e) => e.id === 'e-downstream')!).category).toBe('downstream');
+    expect(classifyAuditEvent(auditStore.getAll().find((e) => e.id === 'e-proto-list')!).category).toBe('protocol');
+    expect(classifyAuditEvent(auditStore.getAll().find((e) => e.id === 'e-proto-notif')!).category).toBe('protocol');
+    expect(classifyAuditEvent(auditStore.getAll().find((e) => e.id === 'e-gw')!).category).toBe('gateway');
+
+    // Business-only scope excludes protocol polling but keeps business + gateway
+    const biz = auditStore.query({ scope: 'business' });
+    expect(biz.total).toBe(8);
+    expect(biz.facets?.counts).toEqual({ total: 10, business: 7, protocol: 2, gateway: 1 });
+    expect(biz.facets?.bots).toEqual(['agent-toolbox', 'ai-web-free', 'only-poller-bot', 'orca-expert']);
+
+    // Filter by bot + category
+    const memByAiWeb = auditStore.query({ scope: 'business', bot: 'ai-web-free', category: 'memory' });
+    expect(memByAiWeb.total).toBe(2);
+
+    // Exact targetServer filter (including gateway)
+    const gwServer = auditStore.query({ scope: 'business', server: 'gateway' });
+    expect(gwServer.total).toBe(2); // e-meta (targetServer: gateway) + e-gw (host: gateway)
+
+    const ghServer = auditStore.query({ scope: 'business', server: 'io_github_github_github_mcp_server' });
+    expect(ghServer.total).toBe(1);
+    expect(ghServer.entries[0].id).toBe('e-github');
+
+    // Callers aggregation distinguishes businessCalls vs protocolCalls & prioritizes business tools
+    const allRes = auditStore.query({ scope: 'all' });
+    const orcaCaller = allRes.callers.find((c) => c.bot === 'orca-expert')!;
+    expect(orcaCaller.businessCalls).toBe(3);
+    expect(orcaCaller.protocolCalls).toBe(1);
+    expect(orcaCaller.lastBusinessToolName).toBe('toolbox__discover_capabilities');
+    expect(orcaCaller.lastToolName).toBe('toolbox__discover_capabilities');
+    expect(orcaCaller.recentTools).not.toContain('tools/list');
+
+    const pollerCaller = allRes.callers.find((c) => c.bot === 'only-poller-bot')!;
+    expect(pollerCaller.businessCalls).toBe(0);
+    expect(pollerCaller.protocolCalls).toBe(1);
+    expect(pollerCaller.lastBusinessToolName).toBeUndefined();
+    expect(pollerCaller.lastToolName).toBe('notifications/initialized');
   });
 });
