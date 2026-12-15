@@ -539,10 +539,14 @@ export const api = {
     }).then((r) => r.data),
 
   getAuditLogs: (params?: {
+    scope?: 'business' | 'all' | 'protocol';
+    onlyBusiness?: boolean;
+    bot?: string;
     host?: string;
     outcome?: string;
     tool?: string;
     server?: string;
+    category?: string;
     q?: string;
     from?: string;
     to?: string;
@@ -562,10 +566,14 @@ export const api = {
   getAuditExportUrl: (
     format: 'json' | 'jsonl' | 'csv',
     params?: {
+      scope?: 'business' | 'all' | 'protocol';
+      onlyBusiness?: boolean;
+      bot?: string;
       host?: string;
       outcome?: string;
       tool?: string;
       server?: string;
+      category?: string;
       q?: string;
       from?: string;
       to?: string;

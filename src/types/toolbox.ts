@@ -422,6 +422,8 @@ export interface AuditAgentSummary {
   bot?: string;
   transport?: TransportProtocol;
   totalCalls: number;
+  businessCalls: number;
+  protocolCalls: number;
   okCount: number;
   blockedCount: number;
   errorCount: number;
@@ -430,11 +432,15 @@ export interface AuditAgentSummary {
   avgLatencyMs: number;
   lastSeenAt: string;
   lastToolName?: string;
+  lastBusinessToolName?: string;
   recentTools: string[];
 }
 
 export interface AuditSummaryStats {
   totalCalls: number;
+  businessCalls: number;
+  protocolCalls: number;
+  gatewayEvents: number;
   okCount: number;
   blockedCount: number;
   errorCount: number;
@@ -444,11 +450,31 @@ export interface AuditSummaryStats {
   avgLatencyMs: number;
 }
 
+export interface AuditCategoryFacet {
+  key: string;
+  label: string;
+  count: number;
+}
+
+export interface AuditQueryFacets {
+  bots: string[];
+  hosts: string[];
+  servers: string[];
+  categories: AuditCategoryFacet[];
+  counts: {
+    total: number;
+    business: number;
+    protocol: number;
+    gateway: number;
+  };
+}
+
 export interface AuditQueryResponse {
   entries: AuditRpcEvent[];
   total: number;
   summary: AuditSummaryStats;
   callers: AuditAgentSummary[];
+  facets?: AuditQueryFacets;
 }
 
 export interface GatewaySummaryMetrics {

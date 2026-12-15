@@ -1190,16 +1190,33 @@ app.get('/api/v1/state', (_req, res) => {
 
 function parseAuditQueryFilter(req: express.Request) {
   const str = (val: unknown) => (typeof val === 'string' && val.trim() ? val.trim() : undefined);
+  const bool = (val: unknown): boolean | undefined => {
+    if (typeof val !== 'string') return undefined;
+    const norm = val.trim().toLowerCase();
+    if (norm === 'true' || norm === '1') return true;
+    if (norm === 'false' || norm === '0') return false;
+    return undefined;
+  };
   const num = (val: unknown) => {
     if (typeof val !== 'string' || !val.trim()) return undefined;
     const parsed = Number(val);
     return Number.isFinite(parsed) ? parsed : undefined;
   };
+  const rawScope = str(req.query.scope)?.toLowerCase();
+  const scope =
+    rawScope === 'business' || rawScope === 'all' || rawScope === 'protocol'
+      ? (rawScope as 'business' | 'all' | 'protocol')
+      : undefined;
   return {
+    scope,
+    onlyBusiness: bool(req.query.onlyBusiness),
+    includeProtocol: bool(req.query.includeProtocol),
+    bot: str(req.query.bot),
     host: str(req.query.host),
     outcome: str(req.query.outcome),
     tool: str(req.query.tool),
     server: str(req.query.server),
+    category: str(req.query.category),
     search: str(req.query.q) || str(req.query.search),
     from: str(req.query.from),
     to: str(req.query.to),
