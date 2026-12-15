@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Fragment, useEffect, useMemo, useState } from 'react';
 import type { AuditAgentSummary, AuditQueryResponse, AuditRpcEvent, GatewayStateSnapshot } from '../types/toolbox';
 import { api } from '../lib/api';
 import { ProtoIcon } from './ProtoIcon';
@@ -36,15 +36,57 @@ function computeFromIso(preset: TimeRangePreset): string | undefined {
   return new Date(Date.now() - minutes * 60_000).toISOString();
 }
 
+function describeAuditOutcome(entry: AuditRpcEvent): string {
+  if (entry.method === 'downstream/circuit_open') return '连续失败触发熔断，后续请求会暂时停止转发。';
+  if (entry.method === 'downstream/circuit_half_open') return '熔断器正在进行恢复探测。';
+  if (entry.method === 'downstream/recovered') return '下游服务已通过健康检查。';
+  if (entry.method === 'downstream/circuit_closed') return '熔断已解除，可以继续转发请求。';
+  if (entry.method === 'downstream/restart_attempt') return '网关已尝试重启下游服务。';
+  if (entry.method === 'downstream/failure') return '网关检测到下游服务异常，请查看错误信息。';
+  switch (entry.outcome) {
+    case 'ok': return '请求已完成。';
+    case 'trusted': return '网关已按信任规则处理请求。';
+    case 'redacted': return '请求已完成，网关对敏感内容做了脱敏处理。';
+    case 'blocked': return '网关记录了拦截，具体原因请查看错误信息。';
+    case 'pending_approval': return '请求正在等待审批，尚未完成执行。';
+    case 'error': return '请求执行失败，请结合下方错误信息和摘要排查。';
+    default: return '查看 RPC、路由目标与摘要以了解本次调用。';
+  }
+}
+
 export function ObservabilityView({ state, liveTick, onToast, onCopy }: ObservabilityViewProps) {
   const [hostFilter, setHostFilter] = useState<string>('');
   const [outcomeFilter, setOutcomeFilter] = useState<string>('all');
   const [toolFilter, setToolFilter] = useState<string>('');
+  const [serverFilter, setServerFilter] = useState('');
   const [searchFilter, setSearchFilter] = useState<string>('');
   const [timeRange, setTimeRange] = useState<TimeRangePreset>('all');
-  const [data, setData] = useState<AuditQueryResponse | null>(null);
-  const [loading, setLoading] = useState<boolean>(true);
+  const [result, setResult] = useState<{
+    query: unknown;
+    data?: AuditQueryResponse;
+    from?: string;
+    error?: string;
+  } | null>(null);
+  const [retry, setRetry] = useState(0);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+
+  const activeFilterCount = [
+    Boolean(hostFilter),
+    outcomeFilter !== 'all',
+    Boolean(toolFilter.trim()),
+    Boolean(serverFilter.trim()),
+    Boolean(searchFilter.trim()),
+    timeRange !== 'all',
+  ].filter(Boolean).length;
+
+  const resetFilters = () => {
+    setHostFilter('');
+    setOutcomeFilter('all');
+    setToolFilter('');
+    setServerFilter('');
+    setSearchFilter('');
+    setTimeRange('all');
+  };
 
   const queryParams = useMemo(
     () => ({
@@ -52,37 +94,48 @@ export function ObservabilityView({ state, liveTick, onToast, onCopy }: Observab
       outcome: outcomeFilter !== 'all' ? outcomeFilter : undefined,
       tool: toolFilter.trim() || undefined,
       q: searchFilter.trim() || undefined,
-      from: computeFromIso(timeRange),
+      server: serverFilter.trim() || undefined,
+      timeRange,
+      retry,
+      showDemo: state.visibility.showDemo,
+      showFixtures: state.visibility.showFixtures,
       limit: 120,
     }),
-    [hostFilter, outcomeFilter, toolFilter, searchFilter, timeRange]
+    [hostFilter, outcomeFilter, toolFilter, serverFilter, searchFilter, timeRange, retry, state.visibility.showDemo, state.visibility.showFixtures]
   );
-
-  const fetchAudit = useCallback(async () => {
-    try {
-      const res = await api.getAuditLogs(queryParams);
-      setData(res);
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : '加载审计日志失败');
-    } finally {
-      setLoading(false);
-    }
-  }, [queryParams, onToast]);
 
   useEffect(() => {
     let active = true;
-    const timer = window.setTimeout(() => {
-      if (active) void fetchAudit();
-    }, 80);
+    const timer = window.setTimeout(async () => {
+      const { host, outcome, tool, server, q, limit, timeRange } = queryParams;
+      const from = computeFromIso(timeRange);
+      try {
+        const res = await api.getAuditLogs({ host, outcome, tool, server, q, from, limit });
+        if (!active) return;
+        setResult({ query: queryParams, from, data: res });
+      } catch (err) {
+        if (active) setResult({
+          query: queryParams,
+          error: err instanceof Error ? err.message : '加载审计日志失败',
+        });
+      }
+    }, 100);
     return () => {
       active = false;
       window.clearTimeout(timer);
     };
-  }, [fetchAudit, liveTick, state.visibility.showDemo]);
+  }, [queryParams, liveTick]);
 
-  const entries = data?.entries ?? [];
-  const callers = useMemo(() => filterVisibleCallers(data?.callers ?? []), [data?.callers]);
-  const summary = data?.summary ?? {
+  useEffect(() => {
+    setSelectedId(null);
+  }, [queryParams]);
+
+  const loading = result?.query !== queryParams;
+  const loadError = loading ? undefined : result?.error;
+  const currentData = loading ? undefined : result?.data;
+  const entries = currentData?.entries ?? [];
+  const callers = useMemo(() => filterVisibleCallers(currentData?.callers ?? []), [currentData?.callers]);
+  const summary = currentData?.summary ?? {
     totalCalls: 0,
     okCount: 0,
     blockedCount: 0,
@@ -105,20 +158,24 @@ export function ObservabilityView({ state, liveTick, onToast, onCopy }: Observab
   const hostOptions = useMemo(() => {
     const names = new Set<string>();
     for (const h of state.hosts) names.add(h.name);
-    for (const c of callers) names.add(c.host);
-    if (entries.some((e) => isInternalGatewayHost(e.host)) || isInternalGatewayHost(hostFilter)) {
-      names.add('gateway');
+    for (const c of callers) {
+      names.add(c.host);
+      if (c.bot) names.add(c.bot);
     }
+    names.add('gateway');
+    if (hostFilter) names.add(hostFilter);
     return Array.from(names);
-  }, [state.hosts, callers, entries, hostFilter]);
+  }, [state.hosts, callers, hostFilter]);
 
   const handleExport = (format: 'json' | 'jsonl' | 'csv') => {
+    if (!currentData?.total) return;
     const url = api.getAuditExportUrl(format, {
       host: queryParams.host,
       outcome: queryParams.outcome,
       tool: queryParams.tool,
       q: queryParams.q,
-      from: queryParams.from,
+      server: queryParams.server,
+      from: result?.from,
     });
     const link = document.createElement('a');
     link.href = url;
@@ -139,33 +196,34 @@ export function ObservabilityView({ state, liveTick, onToast, onCopy }: Observab
       {/* KPI Summary */}
       <div className="stats od-grid" id="a-stats">
         <div className="stat">
-          <span className="lbl">网关审计调用总数</span>
-          <span className="num">{data?.total ?? 0}</span>
+          <span className="lbl">符合筛选的审计记录</span>
+          <span className="num">{currentData?.total ?? '—'}</span>
           <span className="sub">
-            {state.visibility.showDemo ? '含演示流量（已标记来源）' : '仅真实网关调用'}
+            {state.visibility.showDemo ? '含演示记录' : state.visibility.showFixtures ? '含测试样例' : '真实调用及网关内部事件'}
           </span>
         </div>
 
         <div className="stat">
           <span className="lbl">已验证路由的 Agent / Bot</span>
-          <span className="num">{summary.activeCallers}</span>
+          <span className="num">{currentData ? summary.activeCallers : '—'}</span>
           <span className="sub ok">通过网关可观测归因</span>
         </div>
 
         <div className="stat">
-          <span className="lbl">成功 / 脱敏 / 拦截</span>
-          <span className="num">
-            {summary.okCount} / {summary.redactedCount} / {summary.blockedCount + summary.errorCount}
-          </span>
-          <span className={`sub ${summary.blockedCount + summary.errorCount > 0 ? 'bad' : 'ok'}`}>
-            拦截 {summary.blockedCount} · 异常 {summary.errorCount}
-          </span>
+          <span className="lbl">记录状态</span>
+          {currentData ? (
+            <div className="small" style={{ lineHeight: 1.8 }}>
+              完成或已信任 {summary.okCount} · 已脱敏 {summary.redactedCount}<br />
+              拦截或熔断 {summary.blockedCount} · 异常 {summary.errorCount} · 待审批 {summary.pendingApprovalCount}
+            </div>
+          ) : '—'}
+          <span className="sub">含网关内部事件</span>
         </div>
 
         <div className="stat">
-          <span className="lbl">平均调用延迟</span>
-          <span className="num">{summary.avgLatencyMs} ms</span>
-          <span className="sub">本地持久化保留最新 2000 条</span>
+          <span className="lbl">审计记录平均耗时</span>
+          <span className="num">{currentData ? summary.avgLatencyMs + ' ms' : '—'}</span>
+          <span className="sub">含内部事件中的等待时间</span>
         </div>
       </div>
 
@@ -251,19 +309,22 @@ export function ObservabilityView({ state, liveTick, onToast, onCopy }: Observab
           <div>
             <h2>结构化调用审计日志</h2>
             <span className="hint">
-              实时同步 · 共 {data?.total ?? 0} 条{entries.length < (data?.total ?? 0) ? `（当前显示最新 ${entries.length} 条）` : ''}
+              {loading ? '正在加载筛选结果…' : loadError ? '审计记录同步失败' : (
+                <>符合条件 {currentData?.total ?? 0} 条 · 当前展示 {entries.length} 条</>
+              )}
+              {(currentData?.total ?? 0) > entries.length ? ' · 导出包含全部匹配记录' : ''}
             </span>
           </div>
           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-            <button type="button" className="btn" onClick={() => handleExport('json')}>
+            <button type="button" className="btn" disabled={!currentData?.total} onClick={() => handleExport('json')}>
               <ProtoIcon name="download" />
               导出 JSON
             </button>
-            <button type="button" className="btn" onClick={() => handleExport('jsonl')}>
+            <button type="button" className="btn" disabled={!currentData?.total} onClick={() => handleExport('jsonl')}>
               <ProtoIcon name="download" />
               导出 JSONL
             </button>
-            <button type="button" className="btn" onClick={() => handleExport('csv')}>
+            <button type="button" className="btn" disabled={!currentData?.total} onClick={() => handleExport('csv')}>
               <ProtoIcon name="download" />
               导出 CSV
             </button>
@@ -292,11 +353,12 @@ export function ObservabilityView({ state, liveTick, onToast, onCopy }: Observab
             style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid var(--line)' }}
           >
             <option value="all">全部结果</option>
-            <option value="ok">成功 (ok)</option>
-            <option value="redacted">已脱敏 (redacted)</option>
-            <option value="blocked">已拦截 (blocked)</option>
-            <option value="pending_approval">待审批 (pending_approval)</option>
-            <option value="error">异常 (error)</option>
+            <option value="ok">完成或状态更新</option>
+            <option value="trusted">已信任</option>
+            <option value="redacted">已完成并脱敏</option>
+            <option value="blocked">拦截或熔断</option>
+            <option value="pending_approval">待审批</option>
+            <option value="error">执行异常</option>
           </select>
 
           <select
@@ -313,8 +375,8 @@ export function ObservabilityView({ state, liveTick, onToast, onCopy }: Observab
 
           <input
             type="text"
-            aria-label="按工具或服务器过滤"
-            placeholder="工具 / Server 名..."
+            aria-label="按工具或操作过滤"
+            placeholder="工具名或操作"
             value={toolFilter}
             onChange={(e) => setToolFilter(e.target.value)}
             style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid var(--line)', minWidth: 160 }}
@@ -322,26 +384,29 @@ export function ObservabilityView({ state, liveTick, onToast, onCopy }: Observab
 
           <input
             type="text"
+            aria-label="按目标服务过滤"
+            placeholder="目标服务"
+            value={serverFilter}
+            onChange={(e) => setServerFilter(e.target.value)}
+            style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid var(--line)', minWidth: 140 }}
+          />
+
+          <input
+            type="text"
             aria-label="关键词搜索"
-            placeholder="搜索 traceId / 摘要 / 关键字..."
+            placeholder="搜 Trace ID、调用方、摘要或错误信息"
             value={searchFilter}
             onChange={(e) => setSearchFilter(e.target.value)}
             style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid var(--line)', flex: 1, minWidth: 200 }}
           />
 
-          {(hostFilter || outcomeFilter !== 'all' || toolFilter || searchFilter || timeRange !== 'all') && (
+          {activeFilterCount > 0 && (
             <button
               type="button"
               className="btn"
-              onClick={() => {
-                setHostFilter('');
-                setOutcomeFilter('all');
-                setToolFilter('');
-                setSearchFilter('');
-                setTimeRange('all');
-              }}
+              onClick={resetFilters}
             >
-              重置筛选
+              清除 {activeFilterCount} 项筛选
             </button>
           )}
         </div>
@@ -355,21 +420,34 @@ export function ObservabilityView({ state, liveTick, onToast, onCopy }: Observab
                 <th>传输</th>
                 <th>工具 / 操作</th>
                 <th>结果</th>
-                <th className="num">延迟</th>
+                <th className="num">耗时 / 等待</th>
                 <th>Trace ID</th>
+                <th>详情</th>
               </tr>
             </thead>
             <tbody>
               {loading && entries.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="small muted">
+                  <td colSpan={8} className="small muted">
                     正在加载审计日志...
+                  </td>
+                </tr>
+              ) : loadError ? (
+                <tr>
+                  <td colSpan={8} className="small" role="alert">
+                    无法加载审计记录。{loadError}{' '}
+                    <button type="button" className="btn" onClick={() => setRetry((n) => n + 1)}>重试</button>
                   </td>
                 </tr>
               ) : entries.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="small muted">
-                    暂无匹配的审计记录。
+                  <td colSpan={8} className="small muted" style={{ padding: 20, textAlign: 'center' }}>
+                    <div>{activeFilterCount ? '没有符合当前条件的记录。' : '当前没有可见的审计记录。通过网关发起调用后，记录会显示在这里。'}</div>
+                    {activeFilterCount > 0 && (
+                      <button type="button" className="btn" style={{ marginTop: 8 }} onClick={resetFilters}>
+                        清除筛选并查看全部记录
+                      </button>
+                    )}
                   </td>
                 </tr>
               ) : (
@@ -377,44 +455,79 @@ export function ObservabilityView({ state, liveTick, onToast, onCopy }: Observab
                   const badge = getAuditOutcomeBadge(entry);
                   const isSelected = selectedEvent?.id === entry.id;
                   return (
-                    <tr
-                      key={entry.id}
-                      className="pick"
-                      aria-selected={isSelected}
-                      onClick={() => setSelectedId((prev) => (prev === entry.id ? null : entry.id))}
-                    >
-                      <td className="mono small" title={formatDateTime(entry.timestamp)}>
-                        {formatTime(entry.timestamp)}
-                      </td>
-                      <td>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                          {isInternalGatewayHost(entry.host) ? (
-                            <span className="tag" title="gateway">
-                              {formatAuditHostLabel(entry.host)}
-                            </span>
-                          ) : (
-                            <b>{entry.host}</b>
+                    <Fragment key={entry.id}>
+                      <tr
+                        className="pick"
+                        aria-selected={isSelected}
+                        onClick={() => setSelectedId((prev) => (prev === entry.id ? null : entry.id))}
+                      >
+                        <td className="mono small" title={formatDateTime(entry.timestamp)}>
+                          {formatTime(entry.timestamp)}
+                        </td>
+                        <td>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                            {isInternalGatewayHost(entry.host) ? (
+                              <span className="tag" title="gateway">
+                                {formatAuditHostLabel(entry.host)}
+                              </span>
+                            ) : (
+                              <b>{entry.host}</b>
+                            )}
+                            {entry.bot && <span className="tag info">{entry.bot}</span>}
+                            {entry.origin === 'demo' && <span className="tag warn">演示</span>}
+                            {entry.origin === 'fixture' && <span className="tag warn">测试样例</span>}
+                          </div>
+                        </td>
+                        <td className="mono small">{entry.transport || '-'}</td>
+                        <td>
+                          <div className="mono small">
+                            {entry.targetServer ? <span className="muted">{entry.targetServer} / </span> : null}
+                            <b>{entry.toolName || entry.method}</b>
+                          </div>
+                          {entry.metaTool && entry.metaTool !== entry.toolName && (
+                            <div className="small muted mono">via {entry.metaTool}</div>
                           )}
-                          {entry.bot && <span className="tag info">{entry.bot}</span>}
-                          {entry.origin === 'demo' && <span className="tag warn">demo</span>}
-                        </div>
-                      </td>
-                      <td className="mono small">{entry.transport || '-'}</td>
-                      <td>
-                        <div className="mono small">
-                          {entry.targetServer ? <span className="muted">{entry.targetServer} / </span> : null}
-                          <b>{entry.toolName || entry.method}</b>
-                        </div>
-                        {entry.metaTool && entry.metaTool !== entry.toolName && (
-                          <div className="small muted mono">via {entry.metaTool}</div>
-                        )}
-                      </td>
-                      <td>
-                        <span className={badge.cls}>{badge.label}</span>
-                      </td>
-                      <td className="num mono small">{entry.latencyMs}ms</td>
-                      <td className="mono small muted">{(entry.correlationId || entry.id).slice(0, 8)}</td>
-                    </tr>
+                        </td>
+                        <td>
+                          <span className={badge.cls}>{badge.label}</span>
+                        </td>
+                        <td className="num mono small">
+                          {entry.method.startsWith('downstream/')
+                            ? entry.latencyMs > 0 ? entry.latencyMs + ' ms 等待' : '—'
+                            : entry.latencyMs + ' ms'}
+                        </td>
+                        <td className="mono small muted">{(entry.correlationId || entry.id).slice(0, 8)}</td>
+                        <td>
+                          <button
+                            type="button"
+                            className="btn"
+                            id={isSelected ? 'audit-detail-trigger' : undefined}
+                            aria-expanded={isSelected}
+                            aria-controls={isSelected ? 'a-detail' : undefined}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              setSelectedId(isSelected ? null : entry.id);
+                            }}
+                          >
+                            {isSelected ? '收起详情' : '查看详情'}
+                          </button>
+                        </td>
+                      </tr>
+                      {isSelected && (
+                        <tr>
+                          <td colSpan={8}>
+                            <AuditDetails
+                              entry={entry}
+                              onCopy={onCopy}
+                              onClose={() => {
+                                document.getElementById('audit-detail-trigger')?.focus();
+                                setSelectedId(null);
+                              }}
+                            />
+                          </td>
+                        </tr>
+                      )}
+                    </Fragment>
                   );
                 })
               )}
@@ -423,105 +536,121 @@ export function ObservabilityView({ state, liveTick, onToast, onCopy }: Observab
         </div>
       </section>
 
-      {/* Expandable Structured Detail Drawer */}
-      {selectedEvent && (
-        <section className="box" id="a-detail">
-          <div className="box-h">
-            <div>
-              <h2>调用详情 · {selectedEvent.toolName || selectedEvent.method}</h2>
-              <span className="hint mono">
-                traceId: {selectedEvent.correlationId || selectedEvent.id} · {formatDateTime(selectedEvent.timestamp)}
-              </span>
-            </div>
-            <div style={{ display: 'flex', gap: 6 }}>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => onCopy(selectedEvent.correlationId || selectedEvent.id, 'Trace ID')}
-              >
-                <ProtoIcon name="copy" />
-                复制 Trace ID
-              </button>
-              <button type="button" className="btn" onClick={() => setSelectedId(null)}>
-                关闭
-              </button>
-            </div>
-          </div>
-          <div className="box-b" style={{ display: 'grid', gap: 12 }}>
-            <div className="grid-2">
-              <div className="stat">
-                <span className="lbl">调用归因</span>
-                <div className="small" style={{ marginTop: 4 }}>
-                  Host: <b>{formatAuditHostLabel(selectedEvent.host, true)}</b>
-                  {selectedEvent.bot ? ` · Bot: ${selectedEvent.bot}` : ''}
-                  {selectedEvent.clientName ? ` · Client: ${selectedEvent.clientName}` : ''}
-                </div>
-                <div className="small muted mono" style={{ marginTop: 4 }}>
-                  Transport: {selectedEvent.transport || '-'} · Session: {selectedEvent.sessionId || '-'}
-                </div>
-              </div>
-              <div className="stat">
-                <span className="lbl">路由目标与结果</span>
-                <div className="small" style={{ marginTop: 4 }}>
-                  RPC: <span className="mono">{selectedEvent.rpcMethod || selectedEvent.method}</span>
-                  {selectedEvent.metaTool ? ` · Meta: ${selectedEvent.metaTool}` : ''}
-                </div>
-                <div className="small muted mono" style={{ marginTop: 4 }}>
-                  Server: {selectedEvent.targetServer || '-'} · Tool: {selectedEvent.toolName || '-'} · {selectedEvent.latencyMs}ms
-                </div>
-              </div>
-            </div>
-
-            {selectedEvent.errorMessage && (
-              <div className="flash bad">
-                <ProtoIcon name="alert" />
-                <div className="t">
-                  <b>错误信息（已脱敏）</b>
-                  <span className="mono small">{selectedEvent.errorMessage}</span>
-                </div>
-              </div>
-            )}
-
-            {selectedEvent.requestSummary && (
-              <div>
-                <div className="small muted" style={{ marginBottom: 4 }}>
-                  请求摘要（已脱敏）
-                </div>
-                <pre className="mono small" style={{ margin: 0, padding: 10, background: 'var(--subtle)', borderRadius: 6, overflowX: 'auto' }}>
-                  {selectedEvent.requestSummary}
-                </pre>
-              </div>
-            )}
-
-            {selectedEvent.responseSummary && (
-              <div>
-                <div className="small muted" style={{ marginBottom: 4 }}>
-                  响应摘要（已脱敏）
-                </div>
-                <pre className="mono small" style={{ margin: 0, padding: 10, background: 'var(--subtle)', borderRadius: 6, overflowX: 'auto' }}>
-                  {selectedEvent.responseSummary}
-                </pre>
-              </div>
-            )}
-
-            <details className="more">
-              <summary className="small">查看完整脱敏 JSON Payload</summary>
-              <div className="inner" style={{ display: 'grid', gap: 8 }}>
-                <pre className="mono small" style={{ margin: 0, padding: 10, background: 'var(--subtle)', borderRadius: 6, overflowX: 'auto' }}>
-                  {JSON.stringify(
-                    {
-                      requestPayload: selectedEvent.requestPayload,
-                      responsePayload: selectedEvent.responsePayload,
-                    },
-                    null,
-                    2
-                  )}
-                </pre>
-              </div>
-            </details>
-          </div>
-        </section>
-      )}
     </>
+  );
+}
+
+function AuditDetails({ entry, onCopy, onClose }: {
+  entry: AuditRpcEvent;
+  onCopy: ObservabilityViewProps['onCopy'];
+  onClose: () => void;
+}) {
+  const badge = getAuditOutcomeBadge(entry);
+  const healthError = entry.method.startsWith('downstream/') ? entry.responsePayload?.error : undefined;
+  const errorMessage = entry.errorMessage || (typeof healthError === 'string' ? healthError : undefined);
+
+  return (
+    <section className="box" id="a-detail" aria-label="调用详情">
+      <div className="box-h">
+        <div>
+          <h3>调用详情 · {entry.toolName || entry.method}</h3>
+          <span className="hint mono">
+            Trace ID {entry.correlationId || entry.id} · {formatDateTime(entry.timestamp)}
+          </span>
+        </div>
+        <div style={{ display: 'flex', gap: 6 }}>
+          <button
+            type="button"
+            className="btn"
+            onClick={() => onCopy(entry.correlationId || entry.id, 'Trace ID')}
+          >
+            <ProtoIcon name="copy" />
+            复制 Trace ID
+          </button>
+          <button type="button" className="btn" onClick={onClose}>
+            关闭
+          </button>
+        </div>
+      </div>
+      <div className="box-b" style={{ display: 'grid', gap: 12 }}>
+        <div className="flash" style={{ borderColor: 'var(--line)' }}>
+          <span className={badge.cls}>
+            {badge.label}
+          </span>
+          <span className="small">{describeAuditOutcome(entry)}</span>
+        </div>
+        <div className="grid-2">
+          <div className="stat">
+            <span className="lbl">调用归因</span>
+            <div className="small" style={{ marginTop: 4 }}>
+              宿主 <b>{formatAuditHostLabel(entry.host, true)}</b>
+              {entry.bot ? ` · Bot ${entry.bot}` : ''}
+              {entry.clientName ? ` · 客户端 ${entry.clientName}` : ''}
+            </div>
+            <div className="small muted mono" style={{ marginTop: 4 }}>
+              传输 {entry.transport || '-'} · 会话 {entry.sessionId || '-'}
+            </div>
+          </div>
+          <div className="stat">
+            <span className="lbl">路由目标</span>
+            <div className="small" style={{ marginTop: 4 }}>
+              RPC <span className="mono">{entry.rpcMethod || entry.method}</span>
+              {entry.metaTool ? ` · 网关入口 ${entry.metaTool}` : ''}
+            </div>
+            <div className="small muted mono" style={{ marginTop: 4 }}>
+              目标服务 {entry.targetServer || '未记录'} · 工具 {entry.toolName || '未记录'}
+            </div>
+          </div>
+        </div>
+
+        {errorMessage && (
+          <div className="flash bad">
+            <ProtoIcon name="alert" />
+            <div className="t">
+              <b>错误信息（已脱敏）</b>
+              <span className="mono small">{errorMessage}</span>
+            </div>
+          </div>
+        )}
+
+        {entry.requestSummary && (
+          <div>
+            <div className="small muted" style={{ marginBottom: 4 }}>
+              请求摘要（已脱敏）
+            </div>
+            <pre className="mono small" style={{ margin: 0, padding: 10, background: 'var(--subtle)', borderRadius: 6, overflowX: 'auto' }}>
+              {entry.requestSummary}
+            </pre>
+          </div>
+        )}
+
+        {entry.responseSummary && (
+          <div>
+            <div className="small muted" style={{ marginBottom: 4 }}>
+              响应摘要（已脱敏）
+            </div>
+            <pre className="mono small" style={{ margin: 0, padding: 10, background: 'var(--subtle)', borderRadius: 6, overflowX: 'auto' }}>
+              {entry.responseSummary}
+            </pre>
+          </div>
+        )}
+
+        <details className="more">
+          <summary className="small">查看已记录的脱敏 JSON</summary>
+          <div className="inner" style={{ display: 'grid', gap: 8 }}>
+            <pre className="mono small" style={{ margin: 0, padding: 10, background: 'var(--subtle)', borderRadius: 6, overflowX: 'auto' }}>
+              {JSON.stringify(
+                {
+                  requestPayload: entry.requestPayload,
+                  responsePayload: entry.responsePayload,
+                },
+                null,
+                2
+              )}
+            </pre>
+          </div>
+        </details>
+      </div>
+    </section>
   );
 }
