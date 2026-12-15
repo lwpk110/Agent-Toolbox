@@ -4520,7 +4520,9 @@ export class GatewayStore {
       origin: server.origin || 'real',
       id: crypto.randomUUID(), timestamp: nowTimeStr(), host: 'gateway',
       method: `downstream/${event.type}`,
-      outcome: failing ? 'blocked' : 'ok', latencyMs: event.delayMs ?? 0,
+      targetServer: server.id,
+      outcome: event.type === 'circuit_open' ? 'blocked' : event.type === 'failure' ? 'error' : 'ok',
+      latencyMs: event.delayMs ?? 0,
       requestPayload: { serverId: server.id, event: event.type, ...(event.attempt === undefined ? {} : { attempt: event.attempt }) },
       responsePayload: JSON.parse(this.redactSensitiveText(JSON.stringify({ health: event.health, ...(event.error ? { error: event.error } : {}) }))),
     };
