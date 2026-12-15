@@ -16,10 +16,13 @@ import { metaTools } from './metaTools';
 import { EventEmitter } from 'events';
 import { downstreamPool } from './downstreamPool';
 import { GatewayPersistence, type PersistedGatewayState } from './persistence';
+import { AuditStore, type AuditExportFormat, type AuditQueryFilter } from './auditStore';
 import { antigravityConfigSnippet } from './adapters/antigravity';
 import { claudeConfigSnippet } from './adapters/claude';
 import { opencodeConfigSnippet } from './adapters/opencode';
 import type {
+  AuditOutcome,
+  AuditQueryResponse,
   AuditRpcEvent,
   CacheHitPoint,
   DocUpdatePoint,
@@ -1561,13 +1564,14 @@ export class GatewayStore {
     timer: ReturnType<typeof setTimeout>;
   }>();
   private auditLogs: AuditRpcEvent[] = [];
+  private readonly auditStore: AuditStore;
   private mcpGatewayInstructions: string | null = null;
   private visibility: VisibilitySettings = {
     showDemo: process.env.TOOLBOX_DEMO_DATA === 'on',
     showFixtures: process.env.TOOLBOX_FIXTURE !== 'off',
   };
 
-  constructor(options: { dataFile?: string; lockFile?: string; githubSyncRemote?: GitHubSyncRemote } = {}) {
+  constructor(options: { dataFile?: string; lockFile?: string; auditLogFile?: string; githubSyncRemote?: GitHubSyncRemote } = {}) {
     this.persistence = new GatewayPersistence(options.dataFile);
     this.toolboxLock = new ToolboxLockFile(options.lockFile);
     this.githubSyncRemote = options.githubSyncRemote || new GitHubContentsRemote();
@@ -1586,6 +1590,14 @@ export class GatewayStore {
     }
     else this.scheduleSave();
     this.applyOriginMigration();
+    const derivedAuditLogFile =
+      options.auditLogFile ||
+      (options.dataFile ? path.join(path.dirname(path.resolve(options.dataFile)), 'audit-logs.jsonl') : undefined);
+    this.auditStore = new AuditStore({
+      logFile: derivedAuditLogFile,
+      redact: (raw) => this.redactSensitiveText(raw),
+    });
+    this.auditStore.seedMemoryOnly(this.auditLogs);
     if (this.reconcileVaultRefsFromState()) {
       this.scheduleSave();
     }
@@ -2237,7 +2249,7 @@ export class GatewayStore {
     const quarantines = this.quarantines.filter(record => this.isOriginVisible(record.origin));
     const docs = this.docs.filter(doc => this.isOriginVisible(doc.origin));
     const memories = this.memories.filter(memory => this.isOriginVisible(memory.origin));
-    const auditLogs = this.auditLogs.filter(event => this.isOriginVisible(event.origin));
+    const auditLogs = this.auditStore.getAll(this.visibility.showDemo).filter((event) => this.isOriginVisible(event.origin));
     const vault = this.getVaultEntriesWithRefs().filter(
       (entry) =>
         this.isOriginVisible(entry.origin) ||
@@ -2863,6 +2875,7 @@ export class GatewayStore {
         method: `quarantine.resolve:${serverId}`, outcome: 'trusted', latencyMs: 0,
         requestPayload: { serverId, action }, responsePayload: { serverId, outcome: 'trusted' },
       };
+      this.auditStore.append(audit, audit.origin !== 'demo');
       this.auditLogs.unshift(audit);
       this.auditLogs.length = Math.min(this.auditLogs.length, 60);
     }
@@ -4248,6 +4261,7 @@ export class GatewayStore {
               },
             },
     };
+    this.auditStore.append(event, event.origin !== 'demo');
     this.auditLogs.unshift(event);
     this.emitEvent('hitl.resolved', { approvalId, decision });
     return item;
@@ -4510,6 +4524,7 @@ export class GatewayStore {
       requestPayload: { serverId: server.id, event: event.type, ...(event.attempt === undefined ? {} : { attempt: event.attempt }) },
       responsePayload: JSON.parse(this.redactSensitiveText(JSON.stringify({ health: event.health, ...(event.error ? { error: event.error } : {}) }))),
     };
+    this.auditStore.append(audit, audit.origin !== 'demo');
     this.auditLogs.unshift(audit);
     this.auditLogs.length = Math.min(this.auditLogs.length, 60);
     this.emitEvent('server.health', { serverId: server.id, type: event.type, health: event.health });
@@ -4549,19 +4564,105 @@ export class GatewayStore {
     }));
   }
 
-  public recordMcpCall(host: string, requestPayload: Record<string, unknown>, responsePayload: Record<string, unknown>, started: number) {
-    const toolName = String((requestPayload.params as Record<string, unknown> | undefined)?.name || '');
+  private resolveTargetServerForTool(toolName: string): string | undefined {
+    if (!toolName) return undefined;
+    if (toolName.startsWith('toolbox__')) return 'gateway';
+    const server = this.servers.find((s) => s.tools.some((t) => t.name === toolName));
+    if (server) return server.id;
+    const sep = toolName.indexOf('__');
+    return sep > 0 ? toolName.slice(0, sep) : undefined;
+  }
+
+  private summarizePayload(payload: unknown): string {
+    const raw = this.redactSensitiveText(JSON.stringify(payload) ?? '');
+    return raw.length > 280 ? `${raw.slice(0, 277)}...` : raw;
+  }
+
+  public queryAuditLogs(filter: AuditQueryFilter = {}): AuditQueryResponse {
+    return this.auditStore.query({
+      ...filter,
+      includeDemo: this.visibility.showDemo,
+      includeFixtures: this.visibility.showFixtures,
+    });
+  }
+
+  public exportAuditLogs(filter: AuditQueryFilter = {}, format: AuditExportFormat = 'json'): { content: string; count: number } {
+    const matched = this.auditStore.filterEvents({
+      ...filter,
+      includeDemo: this.visibility.showDemo,
+      includeFixtures: this.visibility.showFixtures,
+    });
+    const content = AuditStore.formatExport(matched, format);
+    return { content: this.redactSensitiveText(content), count: matched.length };
+  }
+
+  public recordMcpCall(
+    host: string,
+    requestPayload: Record<string, unknown>,
+    responsePayload: Record<string, unknown>,
+    started: number,
+    meta?: {
+      correlationId?: string;
+      clientName?: string;
+      bot?: string;
+      sessionId?: string;
+      transport?: TransportProtocol;
+      metaTool?: string;
+      targetServer?: string;
+      toolName?: string;
+      outcome?: AuditOutcome;
+      latencyMs?: number;
+      errorMessage?: string;
+    }
+  ) {
+    const params = (requestPayload.params as Record<string, unknown> | undefined) || {};
+    const rpcMethod = String(requestPayload.method || '');
+    const rawName = String(params.name || '');
+    const toolName = meta?.toolName || (rawName && !rawName.startsWith('toolbox__') ? rawName : undefined);
+    const metaTool = meta?.metaTool || (rawName.startsWith('toolbox__') ? rawName : undefined);
+    const targetServer = meta?.targetServer || this.resolveTargetServerForTool(toolName || metaTool || '');
+    const origin =
+      metaTool?.startsWith('toolbox__') || rawName.startsWith('toolbox__')
+        ? 'real'
+        : this.servers.find((server) => server.id === targetServer || server.tools.some((tool) => tool.name === (toolName || rawName)))?.origin || 'real';
+    const redactedRequest = JSON.parse(this.redactSensitiveText(JSON.stringify(requestPayload)));
+    const redactedResponse = JSON.parse(this.redactSensitiveText(JSON.stringify(responsePayload)));
+    const rawError = meta?.errorMessage ?? (responsePayload.error && typeof (responsePayload.error as any).message === 'string'
+      ? String((responsePayload.error as any).message)
+      : undefined);
+    const errorMessage = rawError ? this.redactSensitiveText(rawError).slice(0, 260) : undefined;
+    const outcome: AuditOutcome = meta?.outcome || (responsePayload.error ? 'blocked' : 'ok');
+
     const event: AuditRpcEvent = {
-      origin: toolName.startsWith('toolbox__') ? 'real' : this.servers.find(server => server.tools.some(tool => tool.name === toolName))?.origin || 'real',
-      id: crypto.randomUUID(), timestamp: nowTimeStr(), host,
-      method: String((requestPayload.params as Record<string, unknown>)?.name || requestPayload.method),
-      outcome: responsePayload.error ? 'blocked' : 'ok', latencyMs: Date.now() - started,
-      requestPayload: JSON.parse(this.redactSensitiveText(JSON.stringify(requestPayload))),
-      responsePayload: JSON.parse(this.redactSensitiveText(JSON.stringify(responsePayload))),
+      origin,
+      id: crypto.randomUUID(),
+      correlationId: meta?.correlationId || crypto.randomUUID(),
+      timestamp: new Date().toISOString(),
+      host,
+      ...(meta?.clientName ? { clientName: meta.clientName } : {}),
+      ...(meta?.bot ? { bot: meta.bot } : {}),
+      ...(meta?.sessionId ? { sessionId: meta.sessionId } : {}),
+      ...(meta?.transport ? { transport: meta.transport } : {}),
+      method: rawName || rpcMethod,
+      ...(rpcMethod ? { rpcMethod } : {}),
+      ...(metaTool ? { metaTool } : {}),
+      ...(targetServer ? { targetServer } : {}),
+      ...(toolName ? { toolName } : {}),
+      outcome,
+      latencyMs: typeof meta?.latencyMs === 'number' ? meta.latencyMs : Math.max(0, Date.now() - started),
+      requestSummary: this.summarizePayload(params),
+      responseSummary: this.summarizePayload(
+        (responsePayload as Record<string, unknown>).error ?? (responsePayload as Record<string, unknown>).result ?? responsePayload
+      ),
+      ...(errorMessage ? { errorMessage } : {}),
+      requestPayload: redactedRequest,
+      responsePayload: redactedResponse,
     };
+    this.auditStore.append(event, event.origin !== 'demo');
     this.auditLogs.unshift(event);
     this.auditLogs.length = Math.min(this.auditLogs.length, 60);
     this.emitEvent('rpc.executed', event);
+    return event;
   }
 
   /** Sandbox demonstration only. MCP transports must use mcpHandler. */
@@ -4993,6 +5094,7 @@ export class GatewayStore {
       responsePayload,
     };
 
+    this.auditStore.append(event, false);
     this.auditLogs.unshift(event);
     if (this.auditLogs.length > 60) {
       this.auditLogs.length = 60;
@@ -5643,6 +5745,7 @@ export class GatewayStore {
         },
         responsePayload,
       };
+      this.auditStore.append(event, event.origin !== 'demo');
       this.auditLogs.unshift(event);
       if (this.auditLogs.length > 60) {
         this.auditLogs.length = 60;

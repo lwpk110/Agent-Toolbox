@@ -55,7 +55,7 @@ function isRetryableNetworkError(error) {
   ].includes(code);
 }
 
-export async function runStdioBridge({ baseUrl, resolveBaseUrl, host, credentials }) {
+export async function runStdioBridge({ baseUrl, resolveBaseUrl, host, bot = '', transport = 'stdio', credentials }) {
   let currentBaseUrl = (baseUrl || '').replace(/\/+$/, '');
   let session;
   let cachedInitialize = null;
@@ -68,6 +68,8 @@ export async function runStdioBridge({ baseUrl, resolveBaseUrl, host, credential
   const headers = (active = session) => ({
     ...credentials(),
     ...(host ? { 'X-Toolbox-Host': host } : {}),
+    ...(bot ? { 'X-Toolbox-Bot': bot } : {}),
+    ...(transport ? { 'X-Toolbox-Transport': transport } : {}),
     ...(active ? { 'Mcp-Session-Id': active.id } : {}),
   });
 

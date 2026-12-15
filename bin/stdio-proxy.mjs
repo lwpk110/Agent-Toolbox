@@ -202,6 +202,7 @@ async function ensureGatewayBaseUrl(options) {
 async function main() {
   const args = process.argv.slice(2);
   const host = getFlagValue(args, '--host') || 'codex';
+  const bot = getFlagValue(args, '--bot') || process.env.TOOLBOX_BOT || '';
   const port = Number(getFlagValue(args, '--port') || process.env.PORT || 3000);
   const explicitUrl = getFlagValue(args, '--url');
   const baseUrl = await ensureGatewayBaseUrl({ port, explicitUrl });
@@ -209,6 +210,8 @@ async function main() {
     baseUrl,
     resolveBaseUrl: (opts) => ensureGatewayBaseUrl({ port, explicitUrl, ...opts }),
     host,
+    bot,
+    transport: 'stdio',
     credentials: gatewayHeaders,
   });
 }

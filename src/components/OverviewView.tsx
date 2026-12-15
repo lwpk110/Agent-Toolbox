@@ -15,7 +15,7 @@ import { ModalDialog } from './ModalDialog';
 
 interface OverviewViewProps {
   state: GatewayStateSnapshot;
-  onNavigate: (view: 'gateway' | 'skills' | 'kb' | 'vault' | 'sync' | 'sandbox') => void;
+  onNavigate: (view: 'gateway' | 'skills' | 'kb' | 'vault' | 'audit' | 'sync' | 'sandbox') => void;
   onToggleMiddleware: (rule: MiddlewareRule, nextEnabled: boolean) => Promise<void>;
   onUpdateMiddlewareConfig: (
     id: MiddlewareId,
@@ -262,6 +262,16 @@ export function OverviewView({
             {state.metrics.mountedSkills} / {state.metrics.totalSkills}
           </span>
           <span className="sub">其余待命，不占 Token</span>
+        </button>
+
+        <button
+          type="button"
+          className="stat"
+          onClick={() => onNavigate('audit')}
+        >
+          <span className="lbl">近期网关调用审计</span>
+          <span className="num">{state.auditLogs.length} 条</span>
+          <span className="sub ok">点击查看 Agent 路由证明与导出</span>
         </button>
 
         <button

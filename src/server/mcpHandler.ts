@@ -11,6 +11,16 @@ import path from 'node:path';
 import { RpcError, rpcError } from './rpcError';
 export { rpcError } from './rpcError';
 
+import type { AuditOutcome } from '../types/toolbox';
+
+const AUDITABLE_METHODS = new Set([
+  'initialize',
+  'tools/list',
+  'tools/call',
+  'resources/read',
+  'prompts/get',
+]);
+
 const META_TOOL_NAMES = [
   'toolbox__discover_capabilities',
   'toolbox__inspect_schema',
@@ -158,7 +168,16 @@ export function createMcpHandler(store: GatewayStore) {
   async function execute(msg: Record<string, any>, context: McpCallContext, signal: AbortSignal): Promise<any> {
     const started = Date.now();
     const startedPerf = performance.now();
-    const hostName = context.hostName || msg.params?.clientInfo?.name || 'Unknown Host';
+    const clientName = context.clientName || (typeof msg.params?.clientInfo?.name === 'string' ? msg.params.clientInfo.name : undefined);
+    const hostName = context.hostName || clientName || 'Unknown Host';
+    const correlationId =
+      context.correlationId ||
+      (isObject(msg.params?._meta) && typeof msg.params._meta.correlationId === 'string' ? msg.params._meta.correlationId : undefined) ||
+      crypto.randomUUID();
+    let metaTool: string | undefined;
+    let resolvedToolName: string | undefined;
+    let resolvedTargetServer: string | undefined;
+    let wasRedacted = false;
     let response: any;
     let mintedToken: string | undefined;
     let active = true;
@@ -207,6 +226,8 @@ export function createMcpHandler(store: GatewayStore) {
       switch (msg.method) {
         case 'initialize': {
           if (typeof params.protocolVersion !== 'string' || !isObject(params.clientInfo) || typeof params.clientInfo.name !== 'string') throw new RpcError(-32602, 'Invalid initialize params');
+          resolvedTargetServer = 'gateway';
+          resolvedToolName = 'initialize';
           const instructions = store.getMcpInstructions();
           result = {
             ...(instructions === undefined ? {} : { instructions }),
@@ -217,16 +238,25 @@ export function createMcpHandler(store: GatewayStore) {
           break;
         }
         case 'ping': result = {}; break;
-        case 'tools/list': await store.refreshMcpTools(); result = { tools: store.getMcpTools(hostName) }; break;
+        case 'tools/list':
+          resolvedTargetServer = 'gateway';
+          resolvedToolName = 'tools/list';
+          await store.refreshMcpTools();
+          result = { tools: store.getMcpTools(hostName) };
+          break;
         case 'resources/list': result = { resources: store.getResourcesListForMcp() }; break;
         case 'resources/templates/list': result = { resourceTemplates: store.getResourceTemplatesListForMcp() }; break;
         case 'prompts/list': result = { prompts: store.getPromptsListForMcp() }; break;
         case 'resources/read':
           if (typeof params.uri !== 'string') throw new RpcError(-32602, 'Invalid resources/read params');
+          resolvedTargetServer = 'resources';
+          resolvedToolName = params.uri;
           result = await store.readMcpResource(params.uri);
           break;
         case 'prompts/get':
           if (typeof params.name !== 'string' || (params.arguments !== undefined && !isObject(params.arguments))) throw new RpcError(-32602, 'Invalid prompts/get params');
+          resolvedTargetServer = 'prompts';
+          resolvedToolName = params.name;
           result = await store.getMcpPrompt(params.name, params.arguments);
           break;
         case 'completion/complete': {
@@ -249,14 +279,32 @@ export function createMcpHandler(store: GatewayStore) {
           let name = canonicalizeMcpName(params.name);
           let args = params.arguments || {};
           if (name === 'toolbox__call_tool') {
+            metaTool = 'toolbox__call_tool';
             const innerName = canonicalizeMcpName(String(args.toolName || args.name || '').trim());
             const innerArgs = isObject(args.arguments) ? args.arguments : {};
             if (!innerName || innerName === 'toolbox__call_tool') throw new RpcError(-32602, 'Valid target toolName is required for toolbox__call_tool.');
             name = innerName;
             args = innerArgs;
+          } else if (isReservedToolboxName(name)) {
+            metaTool = name;
+          }
+          resolvedToolName = name;
+          if (isReservedToolboxName(name)) {
+            if (name === 'toolbox__load_skill' || name === 'toolbox__unload_skill' || name === 'toolbox__read_skill_file') {
+              resolvedTargetServer = 'skill';
+              if (typeof args.skillId === 'string' && args.skillId.trim()) resolvedToolName = args.skillId.trim();
+              else if (typeof args.id === 'string' && args.id.trim()) resolvedToolName = args.id.trim();
+            } else if (name === 'toolbox__search_knowledge' || name === 'toolbox__remember') {
+              resolvedTargetServer = 'knowledge';
+            } else {
+              resolvedTargetServer = 'gateway';
+              if (typeof args.toolName === 'string' && args.toolName.trim()) resolvedToolName = args.toolName.trim();
+            }
           }
           store.assertCallArgumentsSafe(args);
           const matchingSkill = store.getSnapshot().skills.find(skill => skill.origin !== 'demo' && skill.mounted && skill.mountedBy === hostName && skill.attachedTools.some(tool => tool.name === name));
+          if (matchingSkill) resolvedTargetServer = `skill:${matchingSkill.id}`;
+          else if (!isReservedToolboxName(name) && name.includes('__')) resolvedTargetServer = name.slice(0, name.indexOf('__'));
           if (!isReservedToolboxName(name) && !matchingSkill) await store.validateMcpTool(name);
           signal.throwIfAborted();
           const definition = store.getMcpTool(name, hostName);
@@ -278,7 +326,9 @@ export function createMcpHandler(store: GatewayStore) {
             ? await executeSkillTool(store, name, args, hostName)
             : await store.callDownstream(name, args, progress);
           const rawText = typeof actual === 'string' ? actual : JSON.stringify(actual);
-          result = { content: [{ type: 'text', text: store.guardToolResult(rawText) }], ...(actual?.isError ? { isError: true } : {}) };
+          const guardedText = store.guardToolResult(rawText);
+          if (guardedText !== rawText) wasRedacted = true;
+          result = { content: [{ type: 'text', text: guardedText }], ...(actual?.isError ? { isError: true } : {}) };
           break;
         }
         default: throw new RpcError(-32601, `Method not found: ${msg.method}`);
@@ -292,10 +342,50 @@ export function createMcpHandler(store: GatewayStore) {
     if (context.hostName || (msg.method === 'initialize' && typeof msg.params?.clientInfo?.name === 'string')) {
       store.recordHostHeartbeat(hostName, { latencyMs: elapsedMs });
     }
-    if (msg.method === 'tools/call') {
+    if (AUDITABLE_METHODS.has(msg.method)) {
       // A downstream can echo its token in a result. Keep that ephemeral value out of audit/state.
-      const auditResponse = mintedToken ? JSON.parse(JSON.stringify(response).split(mintedToken).join('[REDACTED_BY_TOOLBOX]')) : response;
-      store.recordMcpCall(hostName, msg, auditResponse, started);
+      let auditResponse = mintedToken ? JSON.parse(JSON.stringify(response).split(mintedToken).join('[REDACTED_BY_TOOLBOX]')) : response;
+      if (!auditResponse?.error && msg.method === 'initialize') {
+        auditResponse = {
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            protocolVersion: auditResponse?.result?.protocolVersion,
+            serverInfo: auditResponse?.result?.serverInfo,
+            hasInstructions: Boolean(auditResponse?.result?.instructions),
+          },
+        };
+      } else if (!auditResponse?.error && msg.method === 'tools/list') {
+        auditResponse = {
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            toolCount: Array.isArray(auditResponse?.result?.tools) ? auditResponse.result.tools.length : 0,
+          },
+        };
+      }
+      let outcome: AuditOutcome = 'ok';
+      if (auditResponse?.error) {
+        const code = auditResponse.error.code;
+        const message = String(auditResponse.error.message || '');
+        outcome = code === -32007 || code === -32002 || /quarantin|blocked|rejected|denied/i.test(message)
+          ? 'blocked'
+          : 'error';
+      } else if (wasRedacted) {
+        outcome = 'redacted';
+      }
+      store.recordMcpCall(hostName, msg, auditResponse, started, {
+        correlationId,
+        clientName,
+        bot: context.bot,
+        sessionId: context.sessionId,
+        transport: context.transport,
+        metaTool,
+        targetServer: resolvedTargetServer,
+        toolName: resolvedToolName,
+        outcome,
+        latencyMs: elapsedMs,
+      });
     }
     if (!context.onResponseWritten) release?.();
     return response;
