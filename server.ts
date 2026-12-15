@@ -746,7 +746,7 @@ async function installRegistryMcpb(pending: PendingImport, approvals: { trustedC
     });
     if (result.error) throw new Error(result.error);
     registeredServerId = result.server?.id;
-    if (result.server) await gatewayStore.refreshMcpTools(result.server.id);
+    if (result.server) await gatewayStore.refreshMcpTools(result.server.id, { force: true });
     return result;
   } catch (error) {
     if (registeredServerId) {
@@ -1101,7 +1101,7 @@ app.post('/api/v1/import-assistant/:id/confirm', async (req, res) => {
           }
           await verifyRegistryOwnership(pkg);
           result = gatewayStore.addServer({ ...pending.payload, ...approvals, approvedByUser: true } as any);
-          if (result.server) await gatewayStore.refreshMcpTools(result.server.id);
+          if (result.server) await gatewayStore.refreshMcpTools(result.server.id, { force: true });
         } else if (pkg.registryType === 'oci') {
           throw new Error('OCI Registry packages cannot be installed safely by this gateway.');
         } else if (pkg.registryType === 'nuget' || pkg.registryType === 'cargo') {
@@ -1122,7 +1122,7 @@ app.post('/api/v1/import-assistant/:id/confirm', async (req, res) => {
         }
         const payload = { ...pending.payload, env: baseEnv, ...approvals, approvedByUser: true };
         result = gatewayStore.addServer(payload as any);
-        if (result.server) await gatewayStore.refreshMcpTools(result.server.id);
+        if (result.server) await gatewayStore.refreshMcpTools(result.server.id, { force: true });
       }
     } catch (error) {
       sendErr(res, 400, 'IMPORT_CONFIRM_FAILED', (error as Error).message);
@@ -1563,7 +1563,7 @@ app.post('/api/v1/servers', async (req, res) => {
     return;
   }
   if (result.server?.protocol === 'stdio' && result.server.connectOnStart !== false) {
-    await gatewayStore.refreshMcpTools(result.server.id);
+    await gatewayStore.refreshMcpTools(result.server.id, { force: true });
   }
   sendOk(res, gatewayStore.getSnapshot());
 });
@@ -1596,7 +1596,12 @@ app.post('/api/v1/servers/batch', async (req, res) => {
     const enabled = action === 'enable';
     for (const id of serverIds) {
       const resUpdate = gatewayStore.updateServer(id, { enabled });
-      if (!resUpdate.error) affectedCount += 1;
+      if (!resUpdate.error) {
+        affectedCount += 1;
+        if (enabled && resUpdate.server?.connectOnStart !== false) {
+          await gatewayStore.refreshMcpTools(id, { force: true });
+        }
+      }
     }
   } else if (action === 'update-meta') {
     const sourceType = sanitizeServerSourceType(req.body?.sourceType);
@@ -1674,6 +1679,14 @@ app.patch('/api/v1/servers/:id', async (req, res) => {
     sendErr(res, status, 'SERVER_UPDATE_FAILED', result.error);
     return;
   }
+  if (
+    result.server &&
+    result.server.enabled &&
+    result.server.connectOnStart !== false &&
+    (enabled === true || protocol !== undefined || commandOrUrl !== undefined || args !== undefined || env !== undefined || headers !== undefined || secretRef !== undefined)
+  ) {
+    await gatewayStore.refreshMcpTools(result.server.id, { force: true });
+  }
   sendOk(res, gatewayStore.getSnapshot());
 });
 
@@ -1701,7 +1714,7 @@ app.patch('/api/v1/servers/:id/tools-mode', (req, res) => {
 });
 
 app.post('/api/v1/servers/:id/ping', async (req, res) => {
-  const result = await gatewayStore.syncRealServer(req.params.id);
+  const result = await gatewayStore.syncRealServer(req.params.id, { force: true });
   if (!result.server) {
     sendErr(res, 404, 'SERVER_NOT_FOUND', result.error || '未找到指定的 MCP Server。');
     return;
@@ -2763,7 +2776,7 @@ async function startServer() {
   if (ALLOW_UNAUTHENTICATED && !isLoopback(BIND_ADDRESS)) {
     throw new Error('Unauthenticated MCP requires a loopback bind address');
   }
-  await gatewayStore.refreshMcpTools();
+  await gatewayStore.refreshMcpTools(undefined, { force: true });
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({

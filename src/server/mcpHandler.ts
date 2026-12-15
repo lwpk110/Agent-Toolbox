@@ -241,7 +241,7 @@ export function createMcpHandler(store: GatewayStore) {
         case 'tools/list':
           resolvedTargetServer = 'gateway';
           resolvedToolName = 'tools/list';
-          await store.refreshMcpTools();
+          await store.ensureMcpToolsReady();
           result = { tools: store.getMcpTools(hostName) };
           break;
         case 'resources/list': result = { resources: store.getResourcesListForMcp() }; break;
