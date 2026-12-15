@@ -270,6 +270,10 @@ export class AuditStore {
       else if (outcome === 'pending_approval') pendingApprovalCount += 1;
       else if (outcome === 'error') errorCount += 1;
 
+      if (event.host.trim().toLowerCase() === 'gateway') {
+        continue;
+      }
+
       const key = callerKeyOf(event);
       let entry = callerMap.get(key);
       if (!entry) {

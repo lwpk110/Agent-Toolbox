@@ -8,6 +8,11 @@ import path from 'node:path';
 import { AuditStore } from '../src/server/auditStore';
 import { GatewayStore } from '../src/server/gatewayStore';
 import { createMcpHandler } from '../src/server/mcpHandler';
+import {
+  filterVisibleCallers,
+  formatAuditHostLabel,
+  getAuditOutcomeBadge,
+} from '../src/components/observabilityHelpers';
 
 const tempDirs: string[] = [];
 
@@ -386,5 +391,131 @@ describe('Observability & Structured Audit Logging', () => {
     } finally {
       await stopChild(child);
     }
+  });
+
+  test('excludes internal gateway host from callers aggregation while preserving audit entries', () => {
+    const dir = makeTempDir();
+    const auditStore = new AuditStore({ logFile: path.join(dir, 'audit-logs.jsonl') });
+
+    auditStore.append({
+      origin: 'real',
+      id: 'evt-agent-1',
+      timestamp: new Date().toISOString(),
+      host: 'Codex CLI',
+      transport: 'stdio',
+      method: 'tools/call',
+      toolName: 'toolbox__search_knowledge',
+      outcome: 'ok',
+      latencyMs: 12,
+      requestPayload: {},
+      responsePayload: {},
+    });
+
+    auditStore.append({
+      origin: 'real',
+      id: 'evt-gw-1',
+      timestamp: new Date().toISOString(),
+      host: 'gateway',
+      method: 'downstream/failure',
+      targetServer: 'demo-downstream',
+      outcome: 'error',
+      latencyMs: 0,
+      requestPayload: { serverId: 'demo-downstream', event: 'failure' },
+      responsePayload: { error: 'connection refused' },
+    });
+
+    auditStore.append({
+      origin: 'real',
+      id: 'evt-gw-2',
+      timestamp: new Date().toISOString(),
+      host: 'gateway',
+      method: 'downstream/circuit_open',
+      targetServer: 'demo-downstream',
+      outcome: 'blocked',
+      latencyMs: 0,
+      requestPayload: { serverId: 'demo-downstream', event: 'circuit_open' },
+      responsePayload: { error: 'circuit open' },
+    });
+
+    const queried = auditStore.query();
+    expect(queried.total).toBe(3);
+    expect(queried.entries.some((e) => e.host === 'gateway')).toBe(true);
+    expect(queried.callers.map((c) => c.host)).toEqual(['Codex CLI']);
+    expect(queried.summary.activeCallers).toBe(1);
+    expect(queried.summary.errorCount).toBe(1);
+    expect(queried.summary.blockedCount).toBe(1);
+  });
+
+  test('formats gateway host labels, filters callers, and maps downstream health outcomes clearly', () => {
+    expect(formatAuditHostLabel('gateway')).toBe('网关内部');
+    expect(formatAuditHostLabel('gateway', true)).toBe('网关内部 (gateway)');
+    expect(formatAuditHostLabel('Codex CLI')).toBe('Codex CLI');
+
+    const filtered = filterVisibleCallers([
+      {
+        callerKey: 'gateway',
+        host: 'gateway',
+        totalCalls: 4,
+        okCount: 2,
+        blockedCount: 1,
+        errorCount: 1,
+        redactedCount: 0,
+        pendingApprovalCount: 0,
+        avgLatencyMs: 0,
+        lastSeenAt: new Date().toISOString(),
+        recentTools: ['downstream/failure'],
+      },
+      {
+        callerKey: 'Codex CLI',
+        host: 'Codex CLI',
+        totalCalls: 2,
+        okCount: 2,
+        blockedCount: 0,
+        errorCount: 0,
+        redactedCount: 0,
+        pendingApprovalCount: 0,
+        avgLatencyMs: 5,
+        lastSeenAt: new Date().toISOString(),
+        recentTools: ['toolbox__search_knowledge'],
+      },
+    ]);
+    expect(filtered.map((c) => c.host)).toEqual(['Codex CLI']);
+
+    expect(getAuditOutcomeBadge({ method: 'downstream/failure', outcome: 'blocked' })).toEqual({
+      label: '下游异常',
+      cls: 'tag bad',
+    });
+    expect(getAuditOutcomeBadge({ method: 'downstream/failure', outcome: 'error' })).toEqual({
+      label: '下游异常',
+      cls: 'tag bad',
+    });
+    expect(getAuditOutcomeBadge({ method: 'downstream/circuit_open', outcome: 'blocked' })).toEqual({
+      label: '已熔断',
+      cls: 'tag bad',
+    });
+    expect(getAuditOutcomeBadge({ method: 'downstream/restart_attempt', outcome: 'ok' })).toEqual({
+      label: '尝试重启',
+      cls: 'tag warn',
+    });
+    expect(getAuditOutcomeBadge({ method: 'downstream/circuit_half_open', outcome: 'ok' })).toEqual({
+      label: '半开探测',
+      cls: 'tag info',
+    });
+    expect(getAuditOutcomeBadge({ method: 'downstream/circuit_closed', outcome: 'ok' })).toEqual({
+      label: '熔断关闭',
+      cls: 'tag ok',
+    });
+    expect(getAuditOutcomeBadge({ method: 'downstream/recovered', outcome: 'ok' })).toEqual({
+      label: '已恢复',
+      cls: 'tag ok',
+    });
+    expect(getAuditOutcomeBadge({ method: 'tools/call', outcome: 'blocked' })).toEqual({
+      label: '已拦截',
+      cls: 'tag bad',
+    });
+    expect(getAuditOutcomeBadge({ method: 'tools/call', outcome: 'ok' })).toEqual({
+      label: '成功',
+      cls: 'tag ok',
+    });
   });
 });

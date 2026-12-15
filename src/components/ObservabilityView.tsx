@@ -2,6 +2,12 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { AuditAgentSummary, AuditQueryResponse, AuditRpcEvent, GatewayStateSnapshot } from '../types/toolbox';
 import { api } from '../lib/api';
 import { ProtoIcon } from './ProtoIcon';
+import {
+  filterVisibleCallers,
+  formatAuditHostLabel,
+  getAuditOutcomeBadge,
+  isInternalGatewayHost,
+} from './observabilityHelpers';
 
 interface ObservabilityViewProps {
   state: GatewayStateSnapshot;
@@ -11,15 +17,6 @@ interface ObservabilityViewProps {
 }
 
 type TimeRangePreset = '15m' | '1h' | '24h' | 'all';
-
-const OUTCOME_LABELS: Record<string, { label: string; cls: string }> = {
-  ok: { label: '成功', cls: 'tag ok' },
-  redacted: { label: '已脱敏', cls: 'tag warn' },
-  blocked: { label: '已拦截', cls: 'tag bad' },
-  pending_approval: { label: '待审批', cls: 'tag info' },
-  trusted: { label: '已信任', cls: 'tag info' },
-  error: { label: '异常', cls: 'tag bad' },
-};
 
 function formatTime(isoOrDisplay: string): string {
   const ms = Date.parse(isoOrDisplay);
@@ -84,7 +81,7 @@ export function ObservabilityView({ state, liveTick, onToast, onCopy }: Observab
   }, [fetchAudit, liveTick, state.visibility.showDemo]);
 
   const entries = data?.entries ?? [];
-  const callers = data?.callers ?? [];
+  const callers = useMemo(() => filterVisibleCallers(data?.callers ?? []), [data?.callers]);
   const summary = data?.summary ?? {
     totalCalls: 0,
     okCount: 0,
@@ -109,8 +106,11 @@ export function ObservabilityView({ state, liveTick, onToast, onCopy }: Observab
     const names = new Set<string>();
     for (const h of state.hosts) names.add(h.name);
     for (const c of callers) names.add(c.host);
+    if (entries.some((e) => isInternalGatewayHost(e.host)) || isInternalGatewayHost(hostFilter)) {
+      names.add('gateway');
+    }
     return Array.from(names);
-  }, [state.hosts, callers]);
+  }, [state.hosts, callers, entries, hostFilter]);
 
   const handleExport = (format: 'json' | 'jsonl' | 'csv') => {
     const url = api.getAuditExportUrl(format, {
@@ -280,7 +280,7 @@ export function ObservabilityView({ state, liveTick, onToast, onCopy }: Observab
             <option value="">全部 Agent / Host</option>
             {hostOptions.map((h) => (
               <option key={h} value={h}>
-                {h}
+                {formatAuditHostLabel(h, true)}
               </option>
             ))}
           </select>
@@ -374,7 +374,7 @@ export function ObservabilityView({ state, liveTick, onToast, onCopy }: Observab
                 </tr>
               ) : (
                 entries.map((entry) => {
-                  const badge = OUTCOME_LABELS[entry.outcome] || { label: entry.outcome, cls: 'tag' };
+                  const badge = getAuditOutcomeBadge(entry);
                   const isSelected = selectedEvent?.id === entry.id;
                   return (
                     <tr
@@ -388,7 +388,13 @@ export function ObservabilityView({ state, liveTick, onToast, onCopy }: Observab
                       </td>
                       <td>
                         <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                          <b>{entry.host}</b>
+                          {isInternalGatewayHost(entry.host) ? (
+                            <span className="tag" title="gateway">
+                              {formatAuditHostLabel(entry.host)}
+                            </span>
+                          ) : (
+                            <b>{entry.host}</b>
+                          )}
                           {entry.bot && <span className="tag info">{entry.bot}</span>}
                           {entry.origin === 'demo' && <span className="tag warn">demo</span>}
                         </div>
@@ -446,7 +452,7 @@ export function ObservabilityView({ state, liveTick, onToast, onCopy }: Observab
               <div className="stat">
                 <span className="lbl">调用归因</span>
                 <div className="small" style={{ marginTop: 4 }}>
-                  Host: <b>{selectedEvent.host}</b>
+                  Host: <b>{formatAuditHostLabel(selectedEvent.host, true)}</b>
                   {selectedEvent.bot ? ` · Bot: ${selectedEvent.bot}` : ''}
                   {selectedEvent.clientName ? ` · Client: ${selectedEvent.clientName}` : ''}
                 </div>
